@@ -176,6 +176,7 @@ Use secrets:
   k8s-staging   as a file in KUBECONFIG
 
 Host: this computer
+User: me
 Folder: /Users/me/project
 Command:
 kubectl get pods
@@ -184,6 +185,8 @@ Only this command receives the values, but it can send them anywhere it chooses.
 ```
 
 Buttons: `Deny` (the default button: Return presses it, and a timeout denies too), `Allow once`, and `Allow for N min` when `remember_seconds` is above 0. The body ends with a line that says what they do: `Allow once runs this command one time; psudo asks again for the next one. Deny runs nothing.` On macOS the first button is named as the default button only, not also as the cancel button: with both, macOS gives it the Escape key and Return does nothing, so the user has to click. On Linux, zenity and kdialog are supported. zenity gets `--default-cancel`, so Return denies there too. kdialog has no option to choose the default button, so with kdialog Return may press an approval; zenity is tried first for this reason. `ssh-askpass` cannot show buttons, so it counts as no dialog (exit 250).
+
+`User:` is the account the command runs as: the current user on this computer, or on an SSH host the account ssh logs in as, which psudo reads with `ssh -G` (it applies `user@host` and the ssh configuration without connecting). The sudo password dialog and the SSH login dialog show the same line. When psudo cannot tell, it says `User: unknown`.
 
 Text the caller controls cannot rearrange the dialog. The folder is shown on one line, with newlines and tabs as `\n` and `\t`. In the folder and the command, control characters and invisible or direction-changing characters appear as `\u{…}` escapes. The command comes last, so whatever its arguments contain, the lines above it are harness-secrets-sudo-hook's own.
 

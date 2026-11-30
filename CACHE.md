@@ -3,9 +3,9 @@
 Codex and Claude Code use the same cache implementation (built into `psudo`) and
 JSON settings on Linux and macOS. **Caching is off by default**: every command
 shows the dialog. When you turn it on (`"enabled": true`), harness-secrets-sudo-hook reuses a
-**sudo password** that sudo accepted for a command on this computer for
-`ttl_seconds` (7200, two hours). This is normally your own account password, not
-a separate root password.
+**sudo password** that sudo accepted, on this computer or on an SSH host, for
+`ttl_seconds` (7200, two hours, by default). This is normally the account's own
+password, not a separate root password.
 
 **Read this before turning it on.** The OS credential store doesn't keep the
 password from other programs running as you. On macOS the Keychain entry trusts
@@ -16,15 +16,31 @@ put your password in the model's context. The Claude Code guard denies commands
 that read `harness-root-hook` entries, but a guard can be worked around. Codex
 has no deny hook at all.
 
-**Only local commands are cached.** `psudo -H <host>` always shows the dialog,
-and remote passwords are never stored. While a local password is cached, no
+**Each account has its own entry.** This computer's password is one entry. On
+an SSH host, the password of each account (`psudo -H <host>`) gets an entry of
+its own, named by a hash of everything ssh resolves for that destination
+(`ssh -G <host>`): the user it logs in as, the host name, the port, the proxy,
+the known-hosts files and the rest of your ssh configuration for it. A cached
+password is sent only to the account and connection it was typed for. Another
+user, another host, or the same alias after a change to its ssh configuration
+finds no entry, and the dialog asks again. The dialog names the host and the
+user, so you can see whose password is wanted. While a password is cached, no
 dialog appears, so the harness's own approval prompt is what shows you the
 command.
 
 The window starts at successful authentication. Repeated commands **do not extend
 it**. At expiry, the next privileged command requests your password again. Each
-harness has its own credential-store entry; authenticating Codex does not unlock
+harness has its own credential-store entries; authenticating Codex does not unlock
 Claude Code's cache or vice versa. Harness approvals still apply to commands.
+
+| Entry | macOS Keychain service | Linux Secret Service attributes |
+| --- | --- | --- |
+| This computer | `harness-root-hook.<harness>` | `application harness-root-hook`, `harness`, `account` |
+| An SSH account | `harness-root-hook.<harness>.ssh.<key>` | `application harness-root-hook-ssh`, `harness`, `account`, `host <key>` |
+
+`<key>` is the hash of `ssh -G`'s output, so host and user names are not in the
+entry's name. The SSH entries use another `application` on Linux because
+`secret-tool` finds every item that has the attributes it is asked for.
 
 ## Configuration
 
@@ -101,7 +117,8 @@ but do not extend the authentication window. Clear entries explicitly when neede
 
 ## Clear cached credentials
 
-These commands delete credentials without printing them:
+These commands delete a harness's credentials (this computer's and every SSH
+account's) without printing them:
 
 ```sh
 # Codex

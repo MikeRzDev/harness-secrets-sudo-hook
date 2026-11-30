@@ -36,6 +36,7 @@ const DefaultTimeout = 90 * time.Second
 type Request struct {
 	Title   string
 	Host    string // empty means the local machine
+	User    string // the account on Host whose sudo password is asked; "" when unknown
 	Command string // already rendered for display
 	Text    string // when set, the whole dialog body instead of the sudo message
 	Timeout time.Duration
@@ -45,16 +46,28 @@ func (req Request) message() string {
 	if req.Text != "" {
 		return req.Text
 	}
-	return Message(req.Host, req.Command)
+	return Message(req.Host, req.User, req.Command)
+}
+
+// UserLine is the line of a dialog that names the account a command runs as
+// or logs in as, so the user can tell whose password is asked and as whom the
+// command runs. The name comes from the account database or from ssh's
+// configuration, so it is kept on one line; "" means psudo could not tell.
+func UserLine(user string) string {
+	if user == "" {
+		return "User: unknown"
+	}
+	return "User: " + shquote.VisibleLine(user)
 }
 
 // LoginMessage is the dialog body for one of ssh's own login prompts (a
-// password, a one-time code, a key passphrase), shown while psudo logs in.
+// password, a one-time code, a key passphrase), shown while psudo logs in as
+// user ("" when unknown).
 //
 // The prompt text comes from the SSH server, so characters that are invisible
 // or reorder the text are shown as escapes.
-func LoginMessage(host, sshPrompt string) string {
-	return "Host: " + host + "\n\nSSH login asks:\n" + shquote.Visible(strings.TrimSpace(sshPrompt)) +
+func LoginMessage(host, user, sshPrompt string) string {
+	return "Host: " + host + "\n" + UserLine(user) + "\n\nSSH login asks:\n" + shquote.Visible(strings.TrimSpace(sshPrompt)) +
 		"\n\nThis answer goes only to ssh, to log in to " + host +
 		". psudo asks for the sudo password separately."
 }
@@ -63,13 +76,19 @@ func LoginMessage(host, sshPrompt string) string {
 // providers (for example a phone approval) implement the same signature.
 type Asker func(ctx context.Context, req Request) ([]byte, error)
 
-// Message is the dialog body.
-func Message(host, command string) string {
+// Message is the dialog body: the host, the account on it whose sudo
+// password is asked ("" when unknown), and the command.
+func Message(host, user, command string) string {
 	label := host
 	if label == "" {
 		label = "this computer"
 	}
-	return "Host: " + label + "\n\nCommand:\n" + command + "\n\nEnter your sudo password on " + label + " to run this command."
+	whose := "the sudo password"
+	if user != "" {
+		whose = "the sudo password of " + shquote.VisibleLine(user)
+	}
+	return "Host: " + label + "\n" + UserLine(user) + "\n\nCommand:\n" + command +
+		"\n\nEnter " + whose + " on " + label + " to run this command."
 }
 
 // Env abstracts the environment so dialog selection is testable.

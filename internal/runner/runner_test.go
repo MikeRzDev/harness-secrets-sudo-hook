@@ -193,8 +193,20 @@ func fakeSudo() int {
 // fakeSSH parses psudo's fixed options, then joins the remote words with
 // spaces and hands them to /bin/sh, as OpenSSH and a POSIX login shell do.
 func fakeSSH() int {
-	logCall("ssh.log")
 	args := os.Args[1:]
+	if len(args) == 3 && args[0] == "-G" && args[1] == "--" {
+		// ssh -G only reads the configuration: it is not a connection, so
+		// it is not logged. The account is the one in user@host, else "test".
+		user, _, found := strings.Cut(args[2], "@")
+		if !found {
+			user = "test"
+		}
+		// A test changes the rest of the configuration in state/ssh-config.
+		more, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "ssh-config"))
+		fmt.Printf("host %s\nuser %s\nport 22\n%s", args[2], user, more)
+		return 0
+	}
+	logCall("ssh.log")
 	opts := map[string]string{}
 	control := ""
 	i := 0
@@ -619,6 +631,19 @@ func TestDialogShowsHiddenCharacters(t *testing.T) {
 	}
 }
 
+// The password dialog names the account whose password it asks for: the one
+// ssh logs in as on a host, the current user on this computer.
+func TestDialogNamesTheAccount(t *testing.T) {
+	for host, want := range map[string]string{"example-host": "test", "deploy@example-host": "deploy", "": cache.Account()} {
+		f := newFixture(t, host)
+		f.run("true")
+		if len(f.asks) != 1 || f.asks[0].User != want || want == "" ||
+			!strings.Contains(prompt.Message(host, f.asks[0].User, "true"), "\nUser: "+want+"\n") {
+			t.Errorf("host %q: dialog %+v, want user %q", host, f.asks, want)
+		}
+	}
+}
+
 func TestLoginBannerPassesThrough(t *testing.T) {
 	f := newFixture(t, "banner")
 	if code := f.run("echo", "hi"); code != 0 || f.out.String() != "Welcome to banner\nhi\n" {
@@ -682,7 +707,8 @@ func TestInteractiveSSHLoginIsKeptAndReused(t *testing.T) {
 	var askEnv struct{ Argv, Env []string }
 	json.Unmarshal([]byte(f.read("askpass.log")), &askEnv)
 	if !reflect.DeepEqual(askEnv.Argv, []string{"(test@otp) Verification code:"}) ||
-		!strings.Contains(strings.Join(askEnv.Env, "\n"), runner.AskpassHostEnv+"=otp") {
+		!strings.Contains(strings.Join(askEnv.Env, "\n"), runner.AskpassHostEnv+"=otp") ||
+		!strings.Contains(strings.Join(askEnv.Env, "\n"), runner.AskpassUserEnv+"=test") {
 		t.Fatalf("askpass argv %q", askEnv.Argv)
 	}
 	// The run itself never carries askpass settings and stays in batch mode.
@@ -947,6 +973,71 @@ func TestCacheDisabledAlwaysPrompts(t *testing.T) {
 	f.run("true")
 	if len(f.asks) != 2 || store.writes != 0 || store.record != nil {
 		t.Fatalf("asks=%d writes=%d record=%+v", len(f.asks), store.writes, store.record)
+	}
+}
+
+// A host's password is cached for the account and connection it was typed
+// for, and is never sent to another user, another host, or the same alias
+// once its ssh configuration changed.
+func TestHostPasswordsAreCachedPerAccount(t *testing.T) {
+	f := newFixture(t, "example-host")
+	f.r.Store = func() (cache.Store, error) { t.Fatal("a host used the local entry"); return nil, nil }
+	stores := map[string]*memStore{}
+	f.r.HostStore = func(key string) (cache.Store, error) {
+		if stores[key] == nil {
+			stores[key] = &memStore{}
+		}
+		return stores[key], nil
+	}
+	for i, step := range []struct {
+		host, config string
+		asks, stores int
+	}{
+		{"example-host", "", 1, 1},
+		{"example-host", "", 1, 1}, // cached: no dialog
+		{"deploy@example-host", "", 2, 2},
+		{"deploy@example-host", "", 2, 2},
+		{"example-host", "hostname elsewhere\n", 3, 3}, // the alias now goes elsewhere
+		{"example-host", "", 3, 3},                     // back as it was: the first entry
+	} {
+		f.host = step.host
+		os.WriteFile(filepath.Join(f.state, "ssh-config"), []byte(step.config), 0o600)
+		f.out.Reset()
+		if code := f.run("echo", "hi"); code != 0 || f.out.String() != "hi\n" {
+			t.Fatalf("step %d: exit %d stdout %q stderr %q", i, code, f.out.String(), f.err.String())
+		}
+		if len(f.asks) != step.asks || len(stores) != step.stores {
+			t.Fatalf("step %d: asks %d stores %d, want %d and %d", i, len(f.asks), len(stores), step.asks, step.stores)
+		}
+	}
+	for _, s := range stores {
+		if s.record == nil || s.record.Password != secret || s.record.TTLSeconds != 7200 {
+			t.Fatalf("record %+v", s.record)
+		}
+	}
+	f.assertNoLeak()
+}
+
+// With caching off, a host needs no credential store at all.
+func TestHostCacheDisabled(t *testing.T) {
+	f := newFixture(t, "example-host")
+	f.r.TTL = func() (int, error) { return 0, nil }
+	f.r.HostStore = func(string) (cache.Store, error) { t.Fatal("store opened with caching off"); return nil, nil }
+	f.run("true")
+	f.run("true")
+	if len(f.asks) != 2 {
+		t.Fatalf("asks %d", len(f.asks))
+	}
+}
+
+// A wrong cached host password is cleared, and the command does not run.
+func TestStaleCachedHostPassword(t *testing.T) {
+	f := newFixture(t, "example-host")
+	store := &memStore{record: &cache.Record{Password: "old", CreatedAt: 999, TTLSeconds: 7200}}
+	f.r.HostStore = func(string) (cache.Store, error) { return store, nil }
+	if code := f.run("true"); code != runner.ExitAuthFailed || len(f.asks) != 0 || store.record != nil ||
+		!strings.Contains(f.err.String(), "WRONG PASSWORD: the cached sudo password for example-host") {
+		t.Fatalf("exit %d asks %d record %+v stderr %q", code, len(f.asks), store.record, f.err.String())
 	}
 }
 

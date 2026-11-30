@@ -31,7 +31,7 @@ Ask Codex to perform the administrative task. Its commands should look like:
 "${CODEX_HOME:-$HOME/.codex}/root-hook/psudo" -H web1 systemctl restart nginx
 ```
 
-A dialog shows the host and command. Enter your sudo password there, never in
+A dialog shows the host, the user and the command. Enter your sudo password there, never in
 chat. Local password caching is off by default (see the risk in CACHE.md); when
 turned on, Codex has its own credential-store entry, separate from Claude Code's.
 Remote hosts always prompt. See

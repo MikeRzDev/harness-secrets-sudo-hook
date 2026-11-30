@@ -79,7 +79,7 @@ func TestDialogSelection(t *testing.T) {
 func TestDialogRules(t *testing.T) {
 	a := Request{Title: "t", Host: "h", Command: "c", Timeout: 30 * time.Second}.dialog()
 	if a.Kind != KindAsk || !a.Hidden || !reflect.DeepEqual(a.Buttons, []string{"Cancel", "OK"}) ||
-		a.Default != 1 || a.Cancel != 0 || a.Seconds != 30 || a.Text != Message("h", "c") {
+		a.Default != 1 || a.Cancel != 0 || a.Seconds != 30 || a.Text != Message("h", "", "c") {
 		t.Errorf("answer dialog %+v", a)
 	}
 	c := Choice{Title: "t", Text: "x", Buttons: []string{"Deny", "Allow"}}.dialog()
@@ -108,7 +108,7 @@ func TestDialogRules(t *testing.T) {
 func realDialogs() []Dialog {
 	return []Dialog{
 		Request{Title: "sudo password (Claude Code)", Host: "web-1", Command: evil}.dialog(),
-		Request{Title: "SSH login (Claude Code)", Text: LoginMessage("web-1", "Password:")}.dialog(),
+		Request{Title: "SSH login (Claude Code)", Text: LoginMessage("web-1", "deploy", "Password:")}.dialog(),
 		Request{Title: "Secret needed", Text: "Enter the value of stripe-api-key", Timeout: 270 * time.Second}.dialog(),
 		Choice{Title: "Secret request", Text: evil, Buttons: []string{"Deny", "Allow once", "Allow for 10 min"}}.dialog(),
 		Choice{Title: "Keep the secret?", Text: "x", Buttons: []string{"This session only", "Save"}}.dialog(),
@@ -155,7 +155,7 @@ func TestMacMappersCarryTheSameDialog(t *testing.T) {
 func TestCommandTextIsDataNotCode(t *testing.T) {
 	d := Request{Title: "sudo password (Claude Code)", Host: "web-1", Command: evil, Timeout: 30 * time.Second}.dialog()
 	o := osascriptBackend(d).args
-	if o[2] != d.Title || o[3] != Message("web-1", evil) || o[4] != "30" || strings.Contains(macDialog, "web-1") {
+	if o[2] != d.Title || o[3] != Message("web-1", "", evil) || o[4] != "30" || strings.Contains(macDialog, "web-1") {
 		t.Fatalf("osascript argv %q", o)
 	}
 	z := zenityBackend("/usr/bin/zenity", d).args
@@ -166,7 +166,7 @@ func TestCommandTextIsDataNotCode(t *testing.T) {
 	if !strings.HasPrefix(k[3], "<qt><pre>") || strings.Contains(k[3], "<b>") || k[2] != "--password" {
 		t.Fatalf("kdialog argv %q", k)
 	}
-	if !strings.Contains(Message("web-1", evil), "Host: web-1") || !strings.Contains(Message("", "x"), "this computer") {
+	if !strings.Contains(Message("web-1", "", evil), "Host: web-1") || !strings.Contains(Message("", "", "x"), "this computer") {
 		t.Fatal("message lacks host label")
 	}
 }
@@ -301,7 +301,7 @@ func TestChoose(t *testing.T) {
 		}
 	}
 	// A login prompt comes from the SSH server: hidden characters are shown.
-	if msg := LoginMessage("web-1", "Password\u202e:\x1b[2J "); !strings.Contains(msg, `Password\u{202E}:\u{001B}[2J`) {
+	if msg := LoginMessage("web-1", "", "Password\u202e:\x1b[2J "); !strings.Contains(msg, `Password\u{202E}:\u{001B}[2J`) {
 		t.Errorf("login message %q", msg)
 	}
 	if _, err := env("linux", ":0", "", "ssh-askpass").Choose(context.Background(), Choice{Buttons: buttons}); !errors.Is(err, ErrNoProvider) {
@@ -408,13 +408,13 @@ func TestLongTextFitsTheDialog(t *testing.T) {
 	}
 	cmd.WriteString("\nsystemctl daemon-reload'")
 
-	text := Message("rivendell", cmd.String())
+	text := Message("rivendell", "", cmd.String())
 	d := Request{Title: "sudo password (Claude Code)", Host: "rivendell", Command: cmd.String()}.dialog()
 	if rows := rowsOf(d.Text); rows > textRows {
 		t.Fatalf("%d rows, want at most %d:\n%s", rows, textRows, d.Text)
 	}
 	lines := strings.Split(text, "\n")
-	if !strings.HasPrefix(d.Text, "Host: rivendell\n\nCommand:\nsh -c 'set -eu\n") ||
+	if !strings.HasPrefix(d.Text, "Host: rivendell\nUser: unknown\n\nCommand:\nsh -c 'set -eu\n") ||
 		!strings.HasSuffix(d.Text, "systemctl daemon-reload'\n\n"+lines[len(lines)-1]) {
 		t.Fatalf("the host, the start and the end of the command must stay:\n%s", d.Text)
 	}
@@ -464,7 +464,7 @@ func TestLongTextFitsTheDialog(t *testing.T) {
 	}
 
 	// A text that fits is left exactly as it is.
-	if short := Message("web-1", "id -u"); fitText(short) != short {
+	if short := Message("web-1", "deploy", "id -u"); fitText(short) != short {
 		t.Fatalf("a short text changed")
 	}
 }

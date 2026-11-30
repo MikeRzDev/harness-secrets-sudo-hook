@@ -31,7 +31,48 @@ const AskpassHostEnv = "PSUDO_SSH_ASKPASS_HOST"
 // psudo-titled dialog whose answer goes to stdout.
 const AskpassTokenEnv = "PSUDO_SSH_ASKPASS_TOKEN"
 
+// AskpassUserEnv carries the account ssh logs in as (see Account) to the
+// login dialog, next to AskpassHostEnv. It is shown only, never used.
+const AskpassUserEnv = "PSUDO_SSH_ASKPASS_USER"
+
 func tokenFile(dir, token string) string { return filepath.Join(dir, "askpass-"+token) }
+
+// Account is the account a command on host runs as: for this computer ("")
+// the current user from the account database, and for an SSH host the
+// account ssh logs in as. ssh -G reports that from the destination (user@host)
+// and the user's ssh configuration (a User line, Match blocks) the same way
+// a connection resolves it, without connecting. "" means it cannot be told.
+func (r *Runner) Account(ctx context.Context, host string) string {
+	if host == "" {
+		return cache.Account()
+	}
+	user, _ := r.resolve(ctx, host)
+	return user
+}
+
+// resolve reads what ssh resolves for host (ssh -G): the account it logs in
+// as, and the password cache key of that account (see cache.HostKey). Both
+// are "" when ssh cannot tell or names no account.
+func (r *Runner) resolve(ctx context.Context, host string) (user, key string) {
+	if r.SSH == "" {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.SSH, "-G", "--", host)
+	cmd.Env = r.SSHEnv
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if name, ok := strings.CutPrefix(line, "user "); ok && strings.TrimSpace(name) != "" {
+			return strings.TrimSpace(name), cache.HostKey(out)
+		}
+	}
+	return "", ""
+}
 
 // AskpassAuthorized reports whether token belongs to a login psudo is running.
 func AskpassAuthorized(dir, token string) bool {
@@ -143,7 +184,8 @@ func (r *Runner) connect(ctx context.Context, host string) ([]string, bool) {
 	tf.Close()
 	defer os.Remove(tokenFile(dir, token))
 	env := append(append([]string(nil), r.SSHEnv...),
-		"SSH_ASKPASS="+r.Askpass, "SSH_ASKPASS_REQUIRE=force", AskpassHostEnv+"="+host, AskpassTokenEnv+"="+token)
+		"SSH_ASKPASS="+r.Askpass, "SSH_ASKPASS_REQUIRE=force", AskpassHostEnv+"="+host, AskpassTokenEnv+"="+token,
+		AskpassUserEnv+"="+r.Account(ctx, host))
 	login := []string{"-T", "-o", "ControlMaster=yes", "-o", "ControlPath=" + controlPath(dir),
 		"-o", "ControlPersist=" + strconv.Itoa(int(persist/time.Second)),
 		"-o", "ConnectTimeout=15", "-o", "NumberOfPasswordPrompts=1", "--", host, "true"}

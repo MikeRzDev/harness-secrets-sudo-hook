@@ -380,6 +380,7 @@ func ParseUse(s string, file bool) (Use, error) {
 // Request is one psudo --secret invocation.
 type Request struct {
 	Host string // "" is this computer
+	User string // the account the command runs as, shown in the dialog; Run sets it
 	Dir  string // working directory, shown in the dialog
 	Uses []Use
 	Argv []string

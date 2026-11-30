@@ -161,11 +161,14 @@ type Runner struct {
 	// running before giving up without sending anything. 0 means DefaultReadyWait.
 	ReadyTimeout time.Duration
 
-	// Password cache for local targets. A nil Store disables caching.
-	Store func() (cache.Store, error)
-	TTL   func() (int, error)
-	Lock  func() (func(), error)
-	Now   func() time.Time
+	// Password cache. Store is the entry of this computer, HostStore the
+	// entry of the SSH account with a key (see cache.HostKey). A nil one
+	// disables caching there.
+	Store     func() (cache.Store, error)
+	HostStore func(key string) (cache.Store, error)
+	TTL       func() (int, error)
+	Lock      func() (func(), error)
+	Now       func() time.Time
 
 	Stdout, Stderr io.Writer
 	Signals        <-chan os.Signal
@@ -271,6 +274,10 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 	}
 
 	var sshOpts []string
+	// account is the one whose password is asked: the current user here, the
+	// account ssh logs in as on host.
+	account := cache.Account()
+	openStore := r.Store
 	if remote {
 		if r.SSH == "" {
 			r.fail("ssh is not installed")
@@ -281,6 +288,15 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 			return ExitSSHFailed
 		}
 		sshOpts = opts
+		// A host's password is cached only under the key of the exact
+		// account and connection it is typed for. Without a key, nothing is
+		// cached.
+		var key string
+		account, key = r.resolve(ctx, host)
+		openStore = nil
+		if key != "" && r.HostStore != nil {
+			openStore = func() (cache.Store, error) { return r.HostStore(key) }
+		}
 	}
 
 	release := func() {}
@@ -288,7 +304,7 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 	ttl := 0
 	var password []byte
 	fromCache := false
-	if !remote && r.Store != nil {
+	if openStore != nil {
 		unlock, err := r.Lock()
 		if err != nil {
 			r.fail("could not lock the password cache")
@@ -300,7 +316,15 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 			r.fail("invalid cache settings in harness-root-hook config.json")
 			return ExitNoProvider
 		}
-		if store, err = r.Store(); err != nil {
+		if remote && ttl <= 0 {
+			// Caching is off, and a host never needed the credential store.
+			openStore = nil
+			release()
+		}
+	}
+	if openStore != nil {
+		var err error
+		if store, err = openStore(); err != nil {
 			r.fail("the OS credential store is unavailable")
 			return ExitNoProvider
 		}
@@ -388,8 +412,8 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 		// The dialog opens only once the target has said it needs the
 		// password. The script waits on stdin meanwhile; on a cancel it is
 		// killed, and it exits by itself if stdin closes without a line.
-		pw, err := r.Ask(ctx, prompt.Request{Title: r.Title, Host: host, Command: shquote.Visible(shquote.Join(argv)),
-			Timeout: prompt.DefaultTimeout})
+		pw, err := r.Ask(ctx, prompt.Request{Title: r.Title, Host: host, User: account,
+			Command: shquote.Visible(shquote.Join(argv)), Timeout: prompt.DefaultTimeout})
 		if err == nil && ctx.Err() != nil {
 			zero(pw)
 			err = prompt.ErrCancelled

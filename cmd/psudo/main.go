@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,7 +42,8 @@ func init() {
 const usage = `usage: psudo [-H <host>] [--] <command> [args...]
 
 Runs <command> as root on this computer, or on <host> over SSH. Your sudo
-password is entered in a desktop dialog that shows the host and command; it is
+password is entered in a desktop dialog that shows the host, the user whose
+password it is (on <host>, the account ssh logs in as) and the command; it is
 never printed or passed in arguments. If <host> needs more than a key to log in
 (a password, a one-time code, a key passphrase), ssh's prompts appear in a
 dialog too, and the connection is kept for 30 minutes after its last use.
@@ -122,7 +124,7 @@ func askpass(ask prompt.Asker, getenv func(string) string, host string, args []s
 	}
 	answer, err := ask(context.Background(), prompt.Request{
 		Title: titleFor(harnessOf(executable()), "SSH login"), Host: host,
-		Text: prompt.LoginMessage(host, text), Timeout: prompt.DefaultTimeout})
+		Text: prompt.LoginMessage(host, getenv(runner.AskpassUserEnv), text), Timeout: prompt.DefaultTimeout})
 	if err != nil {
 		return 1
 	}
@@ -233,6 +235,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		ControlDir: runner.ControlDir,
 		Askpass:    exe,
 		Store:      func() (cache.Store, error) { return cache.NewStore(harness) },
+		HostStore:  func(key string) (cache.Store, error) { return cache.NewHostStore(harness, key) },
 		TTL:        loadTTL,
 		Lock:       func() (func(), error) { return cache.Lock(harness) },
 		Now:        time.Now,
@@ -330,7 +333,7 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		in := &install.Installer{
 			Home: home, CodexHome: os.Getenv("CODEX_HOME"), GOOS: runtime.GOOS, UID: os.Getuid(),
-			Exe: exe, Exec: cache.Run, Store: cache.NewStore, CheckDeps: true, Out: stdout,
+			Exe: exe, Exec: cache.Run, Store: cache.NewStore, ClearHosts: cache.ClearHosts, CheckDeps: true, Out: stdout,
 			AppDir: filepath.Dir(prompt.AppBundle),
 		}
 		switch name + ":" + value {
@@ -378,12 +381,14 @@ func admin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(err)
 		}
+		// The entry of this computer and those of SSH host accounts.
 		if name == "clear-cache" {
-			err = store.Clear()
+			err = errors.Join(store.Clear(), cache.ClearHosts(harness))
 		} else {
 			var ttl int
 			if ttl, err = loadTTL(); err == nil {
-				err = cache.PurgeExpired(store, ttl, float64(time.Now().UnixNano())/1e9)
+				now := float64(time.Now().UnixNano()) / 1e9
+				err = errors.Join(cache.PurgeExpired(store, ttl, now), cache.PurgeExpiredHosts(harness, ttl, now))
 			}
 		}
 		if err != nil {

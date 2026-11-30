@@ -468,7 +468,8 @@ func TestLocalRunDeliversAndRedacts(t *testing.T) {
 	}
 	if len(f.chosen) != 2 || !strings.Contains(f.chosen[0].Text, "commands: "+f.tool) ||
 		!strings.Contains(f.chosen[1].Text, "tok  as TOKEN") || !strings.Contains(f.chosen[1].Text, "kube  as a file in KUBE") ||
-		!strings.Contains(f.chosen[1].Text, "Folder: /work") || f.chosen[1].Buttons[0] != "Deny" || len(f.chosen[1].Buttons) != 2 {
+		!strings.Contains(f.chosen[1].Text, "Host: this computer\nUser: "+cache.Account()+"\nFolder: /work") ||
+		f.chosen[1].Buttons[0] != "Deny" || len(f.chosen[1].Buttons) != 2 {
 		t.Fatalf("dialogs %+v", f.chosen)
 	}
 }
@@ -1242,6 +1243,7 @@ func TestAddingARuleNeedsExistingRulesApproved(t *testing.T) {
 // fakeSSH runs the remote command locally, like ssh to a host with /bin/sh.
 const fakeSSH = `#!/bin/sh
 [ -n "$FAKE_SSH_FAIL" ] && exit 255
+[ "$1" = -G ] && { printf 'host %s\nuser dev\n' "$3"; exit 0; }
 while [ "$1" != "--" ]; do shift; done
 shift; shift
 [ -n "$FAKE_SSH_PATH" ] && PATH=$FAKE_SSH_PATH
@@ -1276,7 +1278,8 @@ func TestRemoteRun(t *testing.T) {
 	if _, err := os.Stat(strings.Fields(out[i+6:])[0]); !os.IsNotExist(err) {
 		t.Fatal("remote secret file survived")
 	}
-	if strings.Contains(f.chosen[1].Text, "Folder:") || !strings.Contains(f.chosen[1].Text, "Host: remote") {
+	// The dialog names the account ssh logs in as, which runs the command.
+	if strings.Contains(f.chosen[1].Text, "Folder:") || !strings.Contains(f.chosen[1].Text, "Host: remote\nUser: dev\n") {
 		t.Fatalf("dialog %q", f.chosen[1].Text)
 	}
 

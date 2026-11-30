@@ -148,7 +148,7 @@ func message(req Request, from map[string]Place) string {
 	if host == "" {
 		host = "this computer"
 	}
-	b.WriteString("\nHost: " + shquote.VisibleLine(host) + "\n")
+	b.WriteString("\nHost: " + shquote.VisibleLine(host) + "\n" + prompt.UserLine(req.User) + "\n")
 	if req.Host == "" {
 		// The folder name is the caller's: kept on one line, it cannot pose
 		// as the Command line below it.
@@ -173,6 +173,14 @@ func (r *Runner) Run(ctx context.Context, req Request) int {
 		if req, code = r.scope(policy, req); code != 0 {
 			return code
 		}
+	}
+	// Every dialog names the account the command runs as, on this computer
+	// or on the SSH host.
+	req.User = ""
+	if req.Host == "" {
+		req.User = cache.Account()
+	} else if r.SSH != nil {
+		req.User = r.SSH.Account(ctx, req.Host)
 	}
 	// A secret with no rule gets the narrowest rule for this request, offered
 	// to the user below. Everything else in Check still applies to it.

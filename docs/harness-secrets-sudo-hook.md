@@ -67,7 +67,7 @@ sequenceDiagram
     H->>K: PreToolUse
     K-->>H: allow
     H->>P: run
-    P->>U: dialog showing host and command
+    P->>U: dialog showing host, user and command
     U-->>P: password or cancel
     P->>T: password over stdin
     T-->>P: command output and exit code
@@ -217,9 +217,9 @@ No automatic retries on a wrong password, since repeated failures count against 
 
 The implementation is the Go binary in `cmd/psudo`. It differs from or extends the draft above in these places:
 
-1. **Local password cache: opt-in (departs from §2 and invariant 3 only when turned on).** Off by default, which matches the draft. With `"enabled": true` in `~/.config/harness-root-hook/config.json`, local `psudo` keeps a fixed window (`ttl_seconds`, 7200), stored only in macOS Keychain or the Linux Secret Service, never in a plaintext file. While a cached password is valid, no dialog appears, so invariant 5 then rests on the harness's own approval prompt.
+1. **Password cache: opt-in (departs from §2 and invariant 3 only when turned on).** Off by default, which matches the draft. With `"enabled": true` in `~/.config/harness-root-hook/config.json`, `psudo` keeps a fixed window (`ttl_seconds`, 7200), stored only in macOS Keychain or the Linux Secret Service, never in a plaintext file. While a cached password is valid, no dialog appears, so invariant 5 then rests on the harness's own approval prompt.
    - **It also weakens invariant 1.** Those stores return the password to any process running as the user: on macOS through `/usr/bin/security`, which the entry trusts, and on Linux through an unlocked Secret Service. That includes the harness's shell. The Claude Code guard denies `security` or `secret-tool` commands on `harness-root-hook` entries (§11.10). This is why the cache is off by default.
-   - Remote hosts are never cached; every `psudo -H` prompts.
+   - SSH hosts are cached the same way, one entry per account and connection: the entry is named by a hash of `ssh -G <host>`'s output (user, host name, port, proxy, known-hosts files, the rest of the configuration). Another user, another host, or a changed ssh configuration for the alias finds no entry and prompts, so a cached password never goes anywhere but the account it was typed for.
 2. **A rejected cached password** clears the entry and exits 252 without re-prompting. The next invocation shows the dialog.
 3. **Execution script.** Both transports run the same fixed `/bin/sh` script with the sudo path, a random marker and the argument vector as positional parameters.
    - When the account is already root (`id -u` is 0, as with `-H root@<host>` on Proxmox, which has no sudo), the script prints `<marker> root` and runs the command itself with stdin closed. No sudo runs, no dialog is shown and nothing is sent: a root login already grants root, so asking would add nothing.

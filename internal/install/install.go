@@ -40,8 +40,11 @@ type Installer struct {
 	Exe       string // the binary to install
 	Exec      cache.ExecFunc
 	Store     func(harness string) (cache.Store, error)
-	CheckDeps bool
-	Out       io.Writer
+	// ClearHosts deletes the cached SSH host passwords of a harness; nil
+	// skips them.
+	ClearHosts func(harness string) error
+	CheckDeps  bool
+	Out        io.Writer
 	// AppDir is where psudo.app goes on macOS (/Applications); "" skips it.
 	AppDir string
 }
@@ -332,6 +335,11 @@ func (in *Installer) clearCache(harness string) error {
 	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("could not clear the cached password: %w", err))
+	}
+	if in.ClearHosts != nil {
+		if err := in.ClearHosts(harness); err != nil {
+			errs = append(errs, fmt.Errorf("could not clear the cached SSH host passwords: %w", err))
+		}
 	}
 	if in.GOOS == "darwin" {
 		if err := in.reaper().Remove(harness); err != nil {

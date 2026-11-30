@@ -72,7 +72,7 @@ Ask Claude Code to run each of these:
 1. `sudo id -u`: converted, it runs as `~/.claude/hooks/psudo id -u`.
 2. `~/.claude/hooks/psudo id -u`: one dialog naming *this computer* and `id -u`, then `0`.
    With the cache off (the default) every run shows the dialog.
-3. `~/.claude/hooks/psudo -H <your-ssh-alias> id -u`: a dialog naming the host, then `0`.
+3. `~/.claude/hooks/psudo -H <your-ssh-alias> id -u`: a dialog naming the host and the user ssh logs in as, then `0`.
    Every remote run prompts.
 4. Cancel a dialog: exit 251. Enter a wrong password: exit 252, and the command does not run.
 

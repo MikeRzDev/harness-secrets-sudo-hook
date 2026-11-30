@@ -62,7 +62,7 @@ can report the problem instead of trying workarounds.
 
 | Where | What happens |
 | --- | --- |
-| Typing | You type the sudo password into a native dialog (macOS `osascript`, Linux `zenity` or `kdialog`). The dialog names the host and shows the command verbatim. |
+| Typing | You type the sudo password into a native dialog (macOS `osascript`, Linux `zenity` or `kdialog`). The dialog names the host and the user whose password it asks for (on an SSH host, the account ssh logs in as, from `ssh -G`), and shows the command verbatim. |
 | Model context | Never. The agent only sees the command's output and exit code. |
 | Command lines and environment | Never. The password is not in any process's argv or environment, locally or on the remote host. |
 | In transit | Through a pipe to sudo on this computer, or through the encrypted SSH channel's stdin to sudo on the remote host. |
@@ -255,9 +255,11 @@ config. Run `psudo --ssh-logout` when you're done.
 
 ## Password caching (opt-in)
 
-**Off by default**: every command shows the dialog. You can let local commands
-reuse a password for a fixed window (two hours) by setting `"enabled": true` in
-`~/.config/harness-root-hook/config.json`. Remote hosts are never cached.
+**Off by default**: every command shows the dialog. You can let commands reuse
+a password for a fixed window (`ttl_seconds`, two hours by default) by setting
+`"enabled": true` in `~/.config/harness-root-hook/config.json`. Each account has
+its own entry: this computer's, and one for each user on each SSH host, so a
+password is only ever sent to the account it was typed for.
 
 Read this first: the cached password lives in macOS Keychain or the Linux Secret
 Service, and any program running as you can read it there, including the
