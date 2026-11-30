@@ -1918,11 +1918,27 @@ func takesProgramFromInput(name string, words []word, k, next int) bool {
 	if strings.ContainsAny(words[next].text, "{}") {
 		return true
 	}
+	values := wrapSpecs[name].values
 	for i := k + 1; i < next; i++ {
 		t := words[i].text
-		if strings.HasPrefix(t, "--replace") || strings.HasPrefix(t, "-I") ||
-			name == "xargs" && (strings.HasPrefix(t, "-J") || strings.HasPrefix(t, "-i")) {
-			return true
+		if strings.HasPrefix(t, "--") {
+			opt, _, _ := strings.Cut(t, "=") // getopt_long takes --repl for --replace
+			if len(opt) > 2 && strings.HasPrefix("--replace", opt) {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(t, "-") {
+			continue
+		}
+		// A cluster: -0I% is -0 then -I %. A value-taking option ends it.
+		for _, ch := range t[1:] {
+			if ch == 'I' || name == "xargs" && (ch == 'J' || ch == 'i') {
+				return true
+			}
+			if strings.ContainsRune(values, ch) {
+				break
+			}
 		}
 	}
 	return false
@@ -2080,11 +2096,19 @@ func (c *simpleCmd) dataVerdict(name string, k int) verdict {
 			return w.text == "config" || strings.HasPrefix(w.text, "-c")
 		}) ||
 		name == "git" && runsCommand(args) ||
+		// Any action but a read can make a link that runs sudo
+		// (--install with a writable --altdir).
+		name == "update-alternatives" && slices.ContainsFunc(args, func(w word) bool {
+			return strings.HasPrefix(w.text, "-") && !alternativesReads[w.text]
+		}) ||
 		name == "gh" && len(args) > 0 && !ghBuiltins[args[0].text]
 	judge := argVerdict
 	if strict {
 		judge = wordVerdict
 	}
+	// cp -s and cp -l make a name that runs what they copy; a copy of sudo
+	// is denied whatever the options, as a link is with ln.
+	linkMaker := name == "cp"
 	commit := name == "git" && len(args) > 0 && args[0].text == "commit"
 	// gh's built-in commands never run an argument as a program, so a title,
 	// a body or an API path is text. After --, gh repo clone and gh repo
@@ -2106,12 +2130,19 @@ func (c *simpleCmd) dataVerdict(name string, k int) verdict {
 			continue
 		}
 		v = worse(v, judge(args[i]))
-		if value, ok := programValue(name, args, i); ok && namesRoot(value) {
+		if slices.ContainsFunc(programValues(name, args, i), namesRoot) {
+			v = denyRoot
+		}
+		if linkMaker && namesRoot(args[i]) {
 			v = denyRoot
 		}
 	}
 	return v
 }
+
+// alternativesReads are the options of update-alternatives that only read.
+var alternativesReads = map[string]bool{"--display": true, "--query": true, "--list": true,
+	"--get-selections": true, "--verbose": true, "--quiet": true, "--help": true, "--version": true}
 
 // programOptions are the options of data commands whose value is a program
 // they run: rg --pre sudo runs sudo on each file. The --opt=sudo form is
@@ -2129,23 +2160,53 @@ var programOptions = map[string][]string{
 		"--tag-name-filter", "--httpd", "--browser"},
 }
 
-// programValue returns the value of a program option at args[i], if it is
-// one: the next word, or what is attached to a short option. gh hands the
-// words after -- to git, so it has git's options.
-func programValue(name string, args []word, i int) (word, bool) {
+// programValues returns what may be the value of a program option at
+// args[i]: the next word, or what is attached to a short option. getopt_long
+// and git accept an abbreviated long option (--compress for
+// --compress-program), so any prefix of a listed one counts. A short option
+// may close a cluster (-aP sudo) or start its value (-aPsudo). The guard does
+// not know which letters take a value, so every listed letter of a cluster
+// gives a candidate (-uxsudo may be -u then -x sudo); more candidates can
+// only add denials. gh hands the words after -- to git, so it has git's
+// options.
+func programValues(name string, args []word, i int) []word {
 	if name == "gh" {
 		name = "git"
 	}
 	t := args[i].text
-	for _, o := range programOptions[name] {
-		switch {
-		case t == o && i+1 < len(args):
-			return args[i+1], true
-		case len(o) == 2 && len(t) > 2 && strings.HasPrefix(t, o):
-			return word{text: t[2:]}, true
+	var out []word
+	next := func() {
+		if i+1 < len(args) {
+			out = append(out, args[i+1])
 		}
 	}
-	return word{}, false
+	if strings.HasPrefix(t, "--") {
+		if len(t) <= 2 || strings.Contains(t, "=") {
+			return nil // --opt=sudo is judged as sudo written to run
+		}
+		for _, o := range programOptions[name] {
+			if strings.HasPrefix(o, t) {
+				next()
+				break
+			}
+		}
+		return out
+	}
+	if !strings.HasPrefix(t, "-") {
+		return nil
+	}
+	for j := 1; j < len(t); j++ {
+		for _, o := range programOptions[name] {
+			if len(o) == 2 && t[j] == o[1] {
+				if j+1 < len(t) {
+					out = append(out, word{text: t[j+1:]})
+				} else {
+					next()
+				}
+			}
+		}
+	}
+	return out
 }
 
 // runsCommand reports whether git's arguments make it run the words that
