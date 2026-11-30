@@ -310,6 +310,7 @@ var (
 		"true": true, "false": true, "stat": true, "file": true, "basename": true, "dirname": true,
 		"realpath": true, "readlink": true, "pwd": true, "cd": true, "man": true, "which": true, "type": true,
 		"whereis": true, "whatis": true, "apropos": true, "locate": true, "info": true, "tldr": true,
+		"dpkg-query": true, "apt-cache": true, "update-alternatives": true,
 		// Loop and case words: a list of words, not a program.
 		"for": true, "select": true, "case": true}
 	reserved = map[string]bool{"!": true, "{": true, "}": true, "if": true, "then": true, "else": true,
@@ -1649,9 +1650,10 @@ func (c *simpleCmd) verdict(full, self string, depth int) (verdict, bool) {
 // as text, since it may read them as code, and all its words together for a
 // credential-store read, which spans several words.
 //
-// Some unknown programs run their arguments (a program merely named psudo, a
-// shell's precommand modifier the guard does not list), so sudo, or a
-// pattern that matches it, as the very next word is denied: X sudo id.
+// An unknown program may run any of its arguments (mytool -x sudo id,
+// docker exec c sudo id), so a later word that names sudo, by name, path or a
+// pattern that matches it, is denied. Read-only tools that take such a name
+// as data (dpkg-query -W sudo, readlink -f /usr/bin/sudo) are data commands.
 // A program named psudo that is not the installed one is judged on its
 // full text.
 func (c *simpleCmd) unknownVerdict(k int) verdict {
@@ -1659,10 +1661,10 @@ func (c *simpleCmd) unknownVerdict(k int) verdict {
 		return c.textVerdict()
 	}
 	v := textVerdict(c.words[k].text)
-	if k+1 < len(c.words) && namesRoot(c.words[k+1]) {
-		v = denyRoot
-	}
 	for i, w := range c.words {
+		if i > k && namesRoot(w) {
+			v = denyRoot
+		}
 		if i != k {
 			v = worse(v, argVerdict(w))
 		}
@@ -1844,7 +1846,7 @@ func (c *simpleCmd) findVerdict(k int, full, self string, depth int) verdict {
 			}
 			if j > i+1 && strings.Contains(c.words[i+1].text, "{}") {
 				// The program is a file find found: it may be sudo.
-				if !c.findExcludesRoot(k) {
+				if !c.findExcludesRoot(k, i) {
 					v = worse(v, denyRoot)
 				}
 				v = worse(v, (&simpleCmd{words: c.words[i+1 : j]}).textVerdict())
@@ -1860,18 +1862,30 @@ func (c *simpleCmd) findVerdict(k int, full, self string, depth int) verdict {
 	return v
 }
 
-// findExcludesRoot reports whether find at k selects files by name in a way
-// that can never select sudo or sshpass: at least one -name or -iname, and
-// none whose pattern matches one of them. -path, -regex and their kin are
-// not read, so with any of them find may select anything.
-func (c *simpleCmd) findExcludesRoot(k int) bool {
+// findExcludesRoot reports whether find at k, before the -exec at at,
+// selects files by name in a way that can never select sudo or sshpass: at
+// least one -name or -iname, and none whose pattern matches one of them.
+// Only tests before the -exec filter what it runs, and only when they are
+// all joined by "and": with !, -not, -o, -or, "," or parentheses a name test
+// may select the opposite. -path, -regex and their kin are not read, and a
+// bracket pattern is not compared ([!…] and [[:alpha:]] mean other things to
+// Go's path.Match), so with any of them find may select anything. The words
+// of an earlier -exec are its command, not tests.
+func (c *simpleCmd) findExcludesRoot(k, at int) bool {
 	named := false
-	for i := k + 1; i < len(c.words); i++ {
+	for i := k + 1; i < at; i++ {
 		switch t := c.words[i].text; t {
-		case "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname":
+		case "-exec", "-execdir", "-ok", "-okdir":
+			for i+1 < at && c.words[i+1].text != ";" && c.words[i+1].text != "+" {
+				i++
+			}
+			i++
+		case "!", "-not", "-o", "-or", ",", "(", ")",
+			"-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname":
 			return false
 		case "-name", "-iname":
-			if i+1 >= len(c.words) || c.words[i+1].dynamic || c.words[i+1].opaque {
+			if i+1 >= at || c.words[i+1].dynamic || c.words[i+1].opaque ||
+				strings.Contains(c.words[i+1].text, "[") {
 				return false
 			}
 			pat := c.words[i+1].text
@@ -1892,30 +1906,22 @@ func (c *simpleCmd) findExcludesRoot(k int) bool {
 }
 
 // takesProgramFromInput reports whether xargs or parallel at k, whose
-// program word is at next, runs a program named by its input: the program
-// word holds the replacement string (-I %, --replace, -i, parallel's {}).
+// program word is at next, may run a program named by its input: the
+// program word holds braces (parallel's {}), or any replacement option is
+// given (-I, -J, -i, --replace), whatever its string. Not comparing the
+// string with the program word keeps an option the guard misreads from
+// hiding where the input goes.
 func takesProgramFromInput(name string, words []word, k, next int) bool {
 	if next >= len(words) {
 		return false
 	}
-	prog := words[next].text
-	if strings.ContainsAny(prog, "{}") {
+	if strings.ContainsAny(words[next].text, "{}") {
 		return true
 	}
 	for i := k + 1; i < next; i++ {
 		t := words[i].text
-		var repl string
-		switch {
-		case t == "-I" && i+1 < next:
-			repl = words[i+1].text
-		case strings.HasPrefix(t, "-I") && len(t) > 2:
-			repl = t[2:]
-		case strings.HasPrefix(t, "--replace="):
-			repl = strings.TrimPrefix(t, "--replace=")
-		case strings.HasPrefix(t, "-i") && len(t) > 2 && name == "xargs":
-			repl = t[2:]
-		}
-		if repl != "" && strings.Contains(prog, repl) {
+		if strings.HasPrefix(t, "--replace") || strings.HasPrefix(t, "-I") ||
+			name == "xargs" && (strings.HasPrefix(t, "-J") || strings.HasPrefix(t, "-i")) {
 			return true
 		}
 	}
@@ -1935,7 +1941,7 @@ var wrapSpecs = map[string]wrapSpec{
 	"timeout":     {values: "sk", long: []string{"--signal", "--kill-after"}, pos: 1},
 	"nice":        {values: "n", long: []string{"--adjustment"}},
 	"ionice":      {values: "cnp", long: []string{"--class", "--classdata", "--pid"}},
-	"xargs":       {values: "aEdILnPs", long: []string{"--arg-file", "--delimiter", "--max-lines", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"}},
+	"xargs":       {values: "aEdIJLnPRSs", long: []string{"--arg-file", "--delimiter", "--max-lines", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"}},
 	"stdbuf":      {values: "ioe", long: []string{"--input", "--output", "--error"}},
 	"chrt":        {pos: 1},
 	"taskset":     {pos: 1},
@@ -2073,6 +2079,7 @@ func (c *simpleCmd) dataVerdict(name string, k int) verdict {
 		name == "git" && slices.ContainsFunc(args, func(w word) bool {
 			return w.text == "config" || strings.HasPrefix(w.text, "-c")
 		}) ||
+		name == "git" && runsCommand(args) ||
 		name == "gh" && len(args) > 0 && !ghBuiltins[args[0].text]
 	judge := argVerdict
 	if strict {
@@ -2099,8 +2106,60 @@ func (c *simpleCmd) dataVerdict(name string, k int) verdict {
 			continue
 		}
 		v = worse(v, judge(args[i]))
+		if value, ok := programValue(name, args, i); ok && namesRoot(value) {
+			v = denyRoot
+		}
 	}
 	return v
+}
+
+// programOptions are the options of data commands whose value is a program
+// they run: rg --pre sudo runs sudo on each file. The --opt=sudo form is
+// already denied as sudo written to run; these catch the value as the next
+// word, and a short option's attached value (git grep -Osudo).
+var programOptions = map[string][]string{
+	"rg":   {"--pre", "--hostname-bin"},
+	"ag":   {"--pager"},
+	"ack":  {"--pager"},
+	"sort": {"--compress-program"},
+	"man":  {"-P", "--pager", "-H", "--html"},
+	"git": {"-x", "--exec", "--extcmd", "-u", "--upload-pack", "--receive-pack", "-O",
+		"--open-files-in-pager", "--sendmail-cmd", "--smtp-server", "--tree-filter",
+		"--index-filter", "--msg-filter", "--env-filter", "--commit-filter", "--parent-filter",
+		"--tag-name-filter", "--httpd", "--browser"},
+}
+
+// programValue returns the value of a program option at args[i], if it is
+// one: the next word, or what is attached to a short option. gh hands the
+// words after -- to git, so it has git's options.
+func programValue(name string, args []word, i int) (word, bool) {
+	if name == "gh" {
+		name = "git"
+	}
+	t := args[i].text
+	for _, o := range programOptions[name] {
+		switch {
+		case t == o && i+1 < len(args):
+			return args[i+1], true
+		case len(o) == 2 && len(t) > 2 && strings.HasPrefix(t, o):
+			return word{text: t[2:]}, true
+		}
+	}
+	return word{}, false
+}
+
+// runsCommand reports whether git's arguments make it run the words that
+// follow as a command: git bisect run, git submodule foreach.
+func runsCommand(args []word) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i].text == "bisect" && args[i+1].text == "run" ||
+			args[i].text == "submodule" && slices.ContainsFunc(args[i+1:], func(w word) bool {
+				return w.text == "foreach"
+			}) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSelf reports whether a command word names the installed psudo: by path
