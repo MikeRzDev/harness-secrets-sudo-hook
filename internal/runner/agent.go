@@ -1,105 +1,181 @@
 package runner
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"os"
-	"path/filepath"
+	"os/exec"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/MikeRzDev/harness-secrets-sudo-hook/internal/cache"
 )
 
-// agent is the ssh-agent psudo --ssh-add loads a key into, as verified by
-// checkAgent.
-type agent struct {
+// Launchctl is launchd's tool on macOS. psudo --ssh-add asks it which
+// ssh-agent the login session runs.
+const Launchctl = "/bin/launchctl"
+
+// The ssh-agent macOS starts for every login session: a launchd job defined
+// by a system file (protected by System Integrity Protection) that runs the
+// system's ssh-agent on a socket launchd creates.
+const (
+	agentJob     = "com.openssh.ssh-agent"
+	agentPlist   = "/System/Library/LaunchAgents/com.openssh.ssh-agent.plist"
+	agentProgram = "/usr/bin/ssh-agent"
+)
+
+// sessionAgent is the login session's ssh-agent, reached over a connection
+// that was verified to end at that agent's process. psudo loads a key over
+// this same connection, never by reconnecting to a path.
+type sessionAgent struct {
+	conn   net.Conn
 	socket string
 	pid    int
-	exe    string
-	dev    uint64
-	ino    uint64
 }
 
-// checkAgent verifies the ssh-agent named by SSH_AUTH_SOCK before a key goes
-// to it. SSH_AUTH_SOCK comes from the caller, who could name a program of its
-// own that keeps the decrypted key; a real ssh-agent only signs with a key and
-// never gives it back. So:
-//   - the path is a socket (not a symlink) owned by this account;
-//   - the process that answers on it, as the kernel reports it (LOCAL_PEERPID
-//     on macOS, SO_PEERCRED on Linux), runs an ssh-agent binary owned by root,
-//     in a directory owned by root, neither writable by anyone else. The
-//     binary comes from the kernel's record of the process (proc_pidpath,
-//     /proc/<pid>/exe), which a process cannot rename.
-func checkAgent(socket string) (*agent, error) {
-	if socket == "" || !filepath.IsAbs(socket) {
-		return nil, errors.New("no ssh-agent to load the key into: SSH_AUTH_SOCK is not set")
+// launchdJob is what launchctl print reports about a job.
+type launchdJob struct {
+	plist, program, socket string
+	pid                    int
+}
+
+// readJob runs launchctl print for the session's agent job and reads the
+// job's definition file, program, process and Listeners socket. Only
+// top-level lines (one tab deep) count, so the job's arguments and
+// environment cannot pass for them.
+func readJob(ctx context.Context, launchctl string, uid int) (launchdJob, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, launchctl, "print", "gui/"+strconv.Itoa(uid)+"/"+agentJob)
+	cmd.Env = cache.Identity([]string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"})
+	out, err := cmd.Output()
+	if err != nil {
+		return launchdJob{}, fmt.Errorf("launchd runs no ssh-agent for this login session (%s)", agentJob)
 	}
-	a := &agent{socket: socket}
-	var err error
-	if a.dev, a.ino, err = socketID(socket); err != nil {
+	var job launchdJob
+	inListeners := false
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := sc.Text()
+		depth := len(line) - len(strings.TrimLeft(line, "\t"))
+		text := strings.TrimSpace(line)
+		switch {
+		case depth == 1 && strings.HasPrefix(text, "path = "):
+			job.plist = strings.TrimPrefix(text, "path = ")
+		case depth == 1 && strings.HasPrefix(text, "program = "):
+			job.program = strings.TrimPrefix(text, "program = ")
+		case depth == 1 && strings.HasPrefix(text, "pid = "):
+			job.pid, _ = strconv.Atoi(strings.TrimPrefix(text, "pid = "))
+		case depth == 2 && text == `"Listeners" = {`:
+			inListeners = true
+		case inListeners && depth == 3 && strings.HasPrefix(text, "path = ") && job.socket == "":
+			job.socket = strings.TrimPrefix(text, "path = ")
+		case inListeners && depth <= 2:
+			inListeners = false
+		}
+	}
+	return job, nil
+}
+
+// connectSessionAgent connects to the login session's ssh-agent and proves
+// that the connection ends at it. SSH_AUTH_SOCK is not used: it comes from
+// the caller, who could name a program of its own that keeps the decrypted
+// key (a real ssh-agent only signs with a key and never gives it back), and
+// any path the account owns can be replaced between a check and a connect.
+//
+//   - launchd's job for the session agent must be the system's, defined by
+//     agentPlist and running agentProgram;
+//   - psudo connects to the job's Listeners socket and makes one request,
+//     so the agent is running and answering on this connection;
+//   - the process at the other end of this connection, as the kernel reports
+//     it (LOCAL_PEERPID), must be the job's process as launchd reports it,
+//     and run agentProgram as the kernel records it (proc_pidpath).
+//
+// A program running as the user can replace the socket file, but not make
+// the job's process answer on a socket of its own, so a replaced socket
+// fails the last check.
+func connectSessionAgent(ctx context.Context, launchctl string, uid int) (*sessionAgent, error) {
+	if launchctl == "" {
+		return nil, errors.New("psudo --ssh-add works only on macOS for now: elsewhere it cannot yet tell the " +
+			"login session's ssh-agent from one that another program started")
+	}
+	job, err := readJob(ctx, launchctl, uid)
+	if err != nil {
 		return nil, err
 	}
-	c, err := net.DialTimeout("unix", socket, 5*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("cannot reach the ssh-agent at %s", socket)
+	if job.plist != agentPlist || job.program != agentProgram || job.socket == "" {
+		return nil, fmt.Errorf("launchd's %s job is not the system's ssh-agent (defined by %q, runs %q)",
+			agentJob, job.plist, job.program)
 	}
-	defer c.Close()
-	raw, err := c.(*net.UnixConn).SyscallConn()
+	conn, err := net.DialTimeout("unix", job.socket, 5*time.Second)
 	if err != nil {
+		return nil, fmt.Errorf("cannot reach the session's ssh-agent at %s", job.socket)
+	}
+	a := &sessionAgent{conn: conn, socket: job.socket}
+	fail := func(err error) (*sessionAgent, error) {
+		conn.Close()
 		return nil, err
+	}
+	// One request: launchd starts the agent on demand, and its process then
+	// answers on this connection.
+	if err := requestIdentities(conn); err != nil {
+		return fail(fmt.Errorf("the session's ssh-agent at %s did not answer", job.socket))
+	}
+	running, err := readJob(ctx, launchctl, uid)
+	if err != nil || running.plist != agentPlist || running.program != agentProgram || running.pid <= 0 {
+		return fail(errors.New("launchd does not report the session's ssh-agent as running"))
+	}
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		return fail(err)
 	}
 	var perr error
-	if err := raw.Control(func(fd uintptr) { a.pid, perr = peerPID(int(fd)) }); err != nil || perr != nil || a.pid <= 0 {
-		return nil, fmt.Errorf("cannot tell which program answers on %s", socket)
+	if err := raw.Control(func(fd uintptr) { a.pid, perr = peerPID(int(fd)) }); err != nil || perr != nil {
+		return fail(errors.New("cannot tell which process answers on the session's ssh-agent socket"))
 	}
-	if a.exe, err = exePath(a.pid); err != nil || a.exe == "" {
-		return nil, fmt.Errorf("cannot tell which program answers on %s", socket)
-	}
-	if filepath.Base(a.exe) != "ssh-agent" || !rootOwned(a.exe) || !rootOwned(filepath.Dir(a.exe)) {
-		return nil, fmt.Errorf("SSH_AUTH_SOCK (%s) is answered by %s, not by the system's ssh-agent; psudo loads keys "+
-			"only into an ssh-agent installed by root", socket, a.exe)
+	exe, err := exePath(a.pid)
+	if a.pid != running.pid || err != nil || exe != agentProgram {
+		return fail(fmt.Errorf("the socket %s is answered by process %d (%s), not by the session's ssh-agent "+
+			"(process %d); something replaced it", job.socket, a.pid, exe, running.pid))
 	}
 	return a, nil
 }
 
-// unchanged reports whether a's socket is still the one checked.
-func (a *agent) unchanged() bool {
-	dev, ino, err := socketID(a.socket)
-	return err == nil && dev == a.dev && ino == a.ino
+// requestIdentities sends SSH_AGENTC_REQUEST_IDENTITIES and reads one reply
+// (draft-miller-ssh-agent: a uint32 length, then the message).
+func requestIdentities(conn net.Conn) error {
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	defer conn.SetDeadline(time.Time{})
+	if _, err := conn.Write([]byte{0, 0, 0, 1, 11}); err != nil {
+		return err
+	}
+	var size [4]byte
+	if _, err := io.ReadFull(conn, size[:]); err != nil {
+		return err
+	}
+	n := int(size[0])<<24 | int(size[1])<<16 | int(size[2])<<8 | int(size[3])
+	if n <= 0 || n > 1<<20 {
+		return errors.New("bad reply")
+	}
+	reply := make([]byte, n)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	if reply[0] != 12 { // SSH_AGENT_IDENTITIES_ANSWER
+		return errors.New("unexpected reply")
+	}
+	return nil
 }
 
-// socketID returns the device and inode of the socket at path, which must be
-// a socket owned by this account.
-func socketID(path string) (uint64, uint64, error) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		return 0, 0, fmt.Errorf("SSH_AUTH_SOCK (%s) is not a socket", path)
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
-		return 0, 0, fmt.Errorf("SSH_AUTH_SOCK (%s) is not owned by this account", path)
-	}
-	return uint64(st.Dev), uint64(st.Ino), nil
-}
-
-// rootOwned reports whether path is owned by root and writable by no one
-// else.
-func rootOwned(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == 0 && info.Mode().Perm()&0o022 == 0
-}
-
-// keyToolEnv is the whole environment of ssh-add and ssh-keygen for psudo
-// --ssh-add: a fixed PATH, the account's own HOME, USER and LOGNAME, the
-// verified agent ("" for none), and no askpass program or display, so the
-// tools take the passphrase from stdin and nothing else from the caller.
+// keyToolEnv is the whole environment of ssh-keygen when psudo checks a
+// passphrase: a fixed PATH, the account's own HOME, USER and LOGNAME, the
+// given agent ("" for none), and no askpass program or display, so the tool
+// takes the passphrase from stdin and nothing else from the caller.
 func keyToolEnv(environ []string, socket string) []string {
 	env := []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "SSH_ASKPASS_REQUIRE=never"}
 	if socket != "" {

@@ -58,10 +58,11 @@ Exit codes: the command's own code, or
 
 SSH keys:
   psudo --ssh-add [-t seconds] <key file>
-  Loads the key into ssh-agent for that long (default: the password cache's
-  window, else 1 hour; at most 24 hours), so plain ssh, scp, rsync and git can
-  use it. A locked key's passphrase is asked in a dialog and checked first: a
-  wrong one exits 252 (WRONG PASSPHRASE), a cancel 251.
+  Loads the key into this login session's ssh-agent for that long (default:
+  the password cache's window, else 1 hour; at most 24 hours), so plain ssh,
+  scp, rsync and git can use it. macOS only for now. A locked key's passphrase
+  is asked in a dialog and checked first: a wrong one exits 252 (WRONG
+  PASSPHRASE), a cancel 251.
 
 Stored secrets (the command runs as you, not as root; see docs/secrets.md):
   psudo [-H <host>] --secret VAR=name [--secret-file VAR=name]... [--] <command> [args...]
@@ -326,14 +327,19 @@ func sshAdd(args []string, stdout, stderr io.Writer) int {
 			seconds = ttl
 		}
 	}
+	launchctl := ""
+	if runtime.GOOS == "darwin" {
+		// Only on macOS can psudo tell the login session's ssh-agent apart.
+		launchctl = runner.Launchctl
+	}
 	k := &runner.KeyAdder{
-		Title:  titleFor(harnessOf(executable()), "SSH key"),
-		SSHAdd: sysbin.Find("ssh-add"),
-		KeyGen: sysbin.Find("ssh-keygen"),
-		Env:    runner.SSHEnv(os.Environ()),
-		Ask:    prompt.System().Ask,
-		Stdout: stdout,
-		Stderr: stderr,
+		Title:     titleFor(harnessOf(executable()), "SSH key"),
+		Launchctl: launchctl,
+		UID:       os.Getuid(),
+		Env:       os.Environ(),
+		Ask:       prompt.System().Ask,
+		Stdout:    stdout,
+		Stderr:    stderr,
 	}
 	return k.Add(context.Background(), key, time.Duration(seconds)*time.Second)
 }

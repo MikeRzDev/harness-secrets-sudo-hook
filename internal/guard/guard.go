@@ -186,7 +186,7 @@ func SessionContext(psudo string, codex bool) string {
 		"The arguments are passed through exactly; use " + p + " sh -c '...' for pipelines; psudo takes no sudo options. " +
 		"psudo shows the user a native dialog naming the host, the user and the command for the sudo password, and, if the host " +
 		"needs a code or password to log in over SSH, a dialog for that too; a locked SSH key's passphrase is asked in the " +
-		"same dialog as the sudo password. When plain ssh, scp, rsync or git needs an SSH key that has a passphrase, run " +
+		"same dialog as the sudo password. When plain ssh, scp, rsync or git needs an SSH key that has a passphrase (macOS), run " +
 		p + " --ssh-add [-t seconds] <key file>: psudo asks for the passphrase in a dialog, checks it, and loads the key " +
 		"into ssh-agent for that long (default 1 hour); never feed a key passphrase to ssh-add or ssh yourself through " +
 		"--secret or SSH_ASKPASS. Never ask the user for a password, passphrase or " +

@@ -162,7 +162,7 @@ go install github.com/MikeRzDev/harness-secrets-sudo-hook/cmd/psudo@latest
 ```
 
 Pin a version with `@v0.2.0` instead of `@latest`; v0.2.0 is the first version
-under this module path. Go builds it from source (Go 1.22+), so `go install`
+under this module path. Go builds it from source (Go 1.26+), so `go install`
 works on any platform Go targets.
 
 ### From a release
@@ -183,7 +183,7 @@ run `xattr -d com.apple.quarantine psudo` first.
 
 ### From source
 
-Requires Go 1.22+.
+Requires Go 1.26+.
 
 ```sh
 git clone https://github.com/MikeRzDev/harness-secrets-sudo-hook.git
@@ -273,7 +273,7 @@ config. Run `psudo --ssh-logout` when you're done.
 
 psudo's own connection serves only psudo's commands. When plain `ssh`, `scp`,
 `rsync` or `git` needs a key that has a passphrase (to upload a file, for
-example), load the key into ssh-agent:
+example), load the key into ssh-agent (macOS for now):
 
 ```sh
 psudo --ssh-add ~/.ssh/deploy_key          # for the cache window (1 hour by default)
@@ -284,16 +284,22 @@ psudo --ssh-add -t 600 ~/.ssh/deploy_key   # for 10 minutes; at most 24 hours
 - A locked key's passphrase is asked in a dialog titled **SSH key**, naming
   the file and how long it stays loaded. It is checked with `ssh-keygen` first,
   so a wrong one exits 252 (`WRONG PASSPHRASE`) at once; a cancel exits 251.
-- The key goes only to the system's ssh-agent. `SSH_AUTH_SOCK` must be a
-  socket you own. The program answering on it, as the kernel reports it, must
-  be an `ssh-agent` binary owned by root. Another program there could keep the
-  decrypted key, so psudo refuses it before asking anything. The dialog names
-  the agent. A Linux agent started by systemd socket activation (the socket
-  belongs to systemd) is refused too.
-- `ssh-add` gets the passphrase on stdin, never in arguments or the
-  environment, and always with a lifetime (`-t`), so the key never stays in
-  the agent for good. It runs with a fixed environment of its own.
-  `ssh-add -d <key file>` removes the key sooner.
+- The key goes only to the ssh-agent macOS runs for your login session:
+  launchd's `com.openssh.ssh-agent` job, defined by the system's own file and
+  running `/usr/bin/ssh-agent`. `SSH_AUTH_SOCK` is not trusted. Another program
+  there could keep the decrypted key, while a real ssh-agent only signs with a
+  key and never gives it back.
+- psudo connects to that agent's socket once, proves with the kernel that the
+  agent's own process answers on that connection, and then adds the key over
+  that same connection. It reads the key file once and decrypts the key
+  itself, so no other program sees the passphrase or the key, and nothing can
+  be swapped in between. If any of this cannot be proven, psudo refuses before
+  asking anything. The dialog names the agent.
+- Always with a lifetime, so the key never stays in the agent for good.
+  `ssh-add -d <key file>` removes it sooner. If `SSH_AUTH_SOCK` points
+  elsewhere, psudo says so: commands using that other socket won't see the key.
+- On Linux it refuses for now: psudo can't yet tell the session's agent from
+  one another program started.
 - Until then, any program running as you can use the key, as with any key in
   ssh-agent.
 
