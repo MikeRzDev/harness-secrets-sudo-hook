@@ -165,14 +165,27 @@ func (r *Runner) connect(ctx context.Context, host string, sudo func() *prompt.R
 		}
 	}
 
+	// BatchMode never asks for anything. When psudo could log in itself,
 	// -v logs the keys the server would accept, which tells a locked key
-	// from one the server refuses. BatchMode never asks for anything.
+	// from one the server refuses. -E writes that log to a private file of
+	// its own: ssh's log escapes what the server sends, while stderr also
+	// carries the server's login banner, which could fake a log line.
 	var keyErr bytes.Buffer
-	if r.ssh(ctx, r.SSHEnv, &keyErr, SSHArgs(host, "true", "-v")...) == nil {
+	probe := SSHArgs(host, "true")
+	keyLog := ""
+	if dir != "" && r.Askpass != "" && r.promptsArePrefixed(ctx) {
+		if f, err := os.CreateTemp(dir, "keylog-"); err == nil {
+			keyLog = f.Name()
+			f.Close()
+			defer os.Remove(keyLog)
+			probe = SSHArgs(host, "true", "-v", "-E", keyLog)
+		}
+	}
+	if r.ssh(ctx, r.SSHEnv, &keyErr, probe...) == nil {
 		return nil, true, nil
 	}
 	if dir == "" || r.Askpass == "" {
-		r.Stderr.Write(withoutDebug(keyErr.Bytes()))
+		r.Stderr.Write(keyErr.Bytes())
 		r.fail("cannot reach %s over SSH with key authentication; the command was not run", host)
 		return nil, false, nil
 	}
@@ -195,7 +208,7 @@ func (r *Runner) connect(ctx context.Context, host string, sudo func() *prompt.R
 	defer os.Remove(tokenFile(dir, token))
 
 	var typed []byte
-	if keys := lockedKeys(keyErr.Bytes()); len(keys) > 0 {
+	if keys := lockedKeys(readLog(keyLog)); len(keys) > 0 {
 		if ks, err := listenKeys(dir, token); err == nil {
 			defer ks.close()
 			var req *prompt.Request

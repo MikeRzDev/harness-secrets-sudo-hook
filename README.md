@@ -242,7 +242,10 @@ host:
    passphrase and ssh-agent does not hold it), harness-secrets-sudo-hook asks
    for the passphrase **in the same dialog as the sudo password**, before it
    connects. It knows this from that keys-only try, which asks nothing:
-   `ssh -v` logs each key the server would accept. No passphrase is asked for
+   `ssh -v` logs each key the server would accept, to a private file the
+   server's banner cannot reach. This needs OpenSSH 8.4 or later, which marks
+   every prompt a server sends, so a server cannot imitate ssh's passphrase
+   prompt; with an older ssh, each prompt gets its own dialog as before. No passphrase is asked for
    a key that ssh-agent holds, a key without a passphrase, or a key the host
    refuses. The sudo field is left out when no sudo password is needed (a
    fresh cached one, or a login as root), and `psudo --secret … -H` asks for

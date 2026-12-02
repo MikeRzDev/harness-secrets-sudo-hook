@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,11 +57,19 @@ func lockedKeys(log []byte) []string {
 // ENCRYPTED. Anything else (unreadable, another format) reports false, and
 // ssh's own prompt, if any, then comes as a separate dialog.
 func encryptedKey(path string) bool {
-	f, err := os.Open(path)
+	// Only a regular file is read. O_NONBLOCK keeps a FIFO or a device in
+	// its place from holding psudo up before the check below.
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
 	data, _ := io.ReadAll(io.LimitReader(f, 64<<10))
 	const begin, end = "-----BEGIN OPENSSH PRIVATE KEY-----", "-----END OPENSSH PRIVATE KEY-----"
 	if i := bytes.Index(data, []byte(begin)); i >= 0 {
@@ -84,15 +93,41 @@ func encryptedKey(path string) bool {
 		bytes.Contains(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----"))
 }
 
-// withoutDebug drops ssh's -v lines from its error output.
-func withoutDebug(log []byte) []byte {
-	var out []byte
-	for _, line := range bytes.SplitAfter(log, []byte("\n")) {
-		if !bytes.HasPrefix(line, []byte("debug")) {
-			out = append(out, line...)
-		}
+// readLog reads the log ssh wrote with -E ("" when there is none).
+func readLog(path string) []byte {
+	if path == "" {
+		return nil
 	}
-	return out
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	data, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+	return data
+}
+
+// prefixedRe reads the OpenSSH version from ssh -V.
+var prefixedRe = regexp.MustCompile(`^OpenSSH_(\d+)\.(\d+)`)
+
+// promptsArePrefixed reports whether ssh is OpenSSH 8.4 or later, which puts
+// "(user@host) " before every prompt a server sends (keyboard-interactive).
+// A server then cannot send a prompt that reads like ssh's own "Enter
+// passphrase for key …", so psudo answers that prompt from its form only
+// then. Otherwise each of ssh's prompts gets a dialog of its own, as before.
+func (r *Runner) promptsArePrefixed(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.SSH, "-V")
+	cmd.Env = r.SSHEnv
+	out, _ := cmd.CombinedOutput()
+	m := prefixedRe.FindStringSubmatch(string(out))
+	if m == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return major > 8 || (major == 8 && minor >= 4)
 }
 
 // KeyLabel is how a key file is named in a dialog: in the home folder as ~/…

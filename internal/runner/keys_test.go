@@ -1,11 +1,14 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLockedKeys(t *testing.T) {
@@ -40,8 +43,32 @@ func TestLockedKeys(t *testing.T) {
 	if lockedKeys([]byte("debug1: Offering public key: "+locked+" ED25519 SHA256:abc explicit\n")) != nil {
 		t.Fatal("a key the server did not accept needs no passphrase")
 	}
-	if got := string(withoutDebug([]byte(log))); got != "user@host: Permission denied (publickey).\n" {
-		t.Fatalf("withoutDebug %q", got)
+	// A FIFO or device named as a key is not read: nothing blocks.
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool)
+	go func() { done <- encryptedKey(fifo) || encryptedKey("/dev/zero") }()
+	select {
+	case got := <-done:
+		if got {
+			t.Fatal("a FIFO or device read as a key")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("encryptedKey blocked on a FIFO")
+	}
+}
+
+func TestPromptsArePrefixed(t *testing.T) {
+	dir := t.TempDir()
+	for version, want := range map[string]bool{"OpenSSH_10.2p1, LibreSSL 3.3.6": true, "OpenSSH_8.4p1 Debian": true,
+		"OpenSSH_8.2p1 Ubuntu-4ubuntu0.5, OpenSSL 1.1.1f": false, "OpenSSH_7.9p1": false, "Dropbear v2022.83": false} {
+		ssh := filepath.Join(dir, "ssh")
+		os.WriteFile(ssh, []byte("#!/bin/sh\necho '"+version+"' >&2\n"), 0o700)
+		if got := (&Runner{SSH: ssh}).promptsArePrefixed(context.Background()); got != want {
+			t.Errorf("%s: %v", version, got)
+		}
 	}
 }
 

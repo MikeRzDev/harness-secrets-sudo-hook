@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -216,10 +217,21 @@ func fakeSSH() int {
 		fmt.Printf("host %s\nuser %s\nport 22\n%s", args[2], user, more)
 		return 0
 	}
+	if len(args) == 1 && args[0] == "-V" {
+		// The version only; not a connection. A test sets an older one in
+		// state/ssh-version.
+		version := "OpenSSH_9.6p1, LibreSSL 3.3.6"
+		if v, err := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "ssh-version")); err == nil {
+			version = string(v)
+		}
+		fmt.Fprintln(os.Stderr, version)
+		return 0
+	}
 	logCall("ssh.log")
 	opts := map[string]string{}
 	control := ""
 	verbose := false
+	var debug io.Writer = os.Stderr
 	i := 0
 	for i < len(args) && args[i] != "--" {
 		switch args[i] {
@@ -228,6 +240,16 @@ func fakeSSH() int {
 		case "-v":
 			verbose = true
 			i++
+		case "-E":
+			// ssh's own log goes to this file; stderr keeps what the server
+			// sends, such as its banner.
+			f, err := os.OpenFile(args[i+1], os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				return 95
+			}
+			defer f.Close()
+			debug = f
+			i += 2
 		case "-o":
 			k, v, _ := strings.Cut(args[i+1], "=")
 			opts[k] = v
@@ -294,11 +316,15 @@ func fakeSSH() int {
 	case host == "locked" && !shared:
 		// Key authentication in BatchMode: the server accepts the key, and
 		// ssh gives it up without asking for its passphrase.
-		if verbose {
+		// A test makes the server refuse the key and send a banner instead
+		// (state/banner), which ssh prints on stderr.
+		banner, refused := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "banner"))
+		os.Stderr.Write(banner)
+		if verbose && refused != nil {
 			key, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-key"))
 			held, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-held"))
-			fmt.Fprintf(os.Stderr, "debug1: Will attempt key: %s ED25519 SHA256:abc explicit%s\n", key, held)
-			fmt.Fprintf(os.Stderr, "debug1: Server accepts key: %s ED25519 SHA256:abc explicit%s\n", key, held)
+			fmt.Fprintf(debug, "debug1: Will attempt key: %s ED25519 SHA256:abc explicit%s\n", key, held)
+			fmt.Fprintf(debug, "debug1: Server accepts key: %s ED25519 SHA256:abc explicit%s\n", key, held)
 		}
 		fmt.Fprintln(os.Stderr, "test@locked: Permission denied (publickey).")
 		return 255
@@ -707,11 +733,7 @@ func TestSSHInvocation(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("ssh calls %d", len(calls))
 	}
-	// The key-only check also logs (-v) which keys the server accepts.
-	if c := calls[0].Argv; len(c) < 6 || c[5] != "-v" {
-		t.Fatalf("key check argv %q", c)
-	}
-	calls[0].Argv = append(append([]string{}, calls[0].Argv[:5]...), calls[0].Argv[6:]...)
+	// Without an interactive login, the key-only check has no -v log to read.
 	for _, c := range calls {
 		if !reflect.DeepEqual(c.Argv[:7], []string{"-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", "example-host"}) {
 			t.Fatalf("ssh argv %q", c.Argv)
@@ -1287,13 +1309,21 @@ func TestLockedKeyFormLeavesOutAnUnneededSudoPassword(t *testing.T) {
 }
 
 // No passphrase is asked when none is needed: the key is in ssh-agent, or
-// its file is not encrypted. ssh's own prompts then come as before.
+// its file is not encrypted. Nor when it cannot be told safely: a line only
+// the server's banner shows, or an OpenSSH older than 8.4, whose prompts a
+// server can imitate. ssh's own prompts then come as before.
 func TestNoPassphraseWhenNoneIsNeeded(t *testing.T) {
-	for name, plain := range map[string]bool{"agent": false, "plain": true} {
+	for _, name := range []string{"agent", "plain", "banner", "old ssh"} {
 		f := newFixture(t, "locked")
-		f.lockedKey(plain)
-		if name == "agent" {
+		path := f.lockedKey(name == "plain")
+		switch name {
+		case "agent":
 			os.WriteFile(filepath.Join(f.state, "locked-held"), []byte(" agent"), 0o600)
+		case "banner":
+			os.WriteFile(filepath.Join(f.state, "banner"),
+				[]byte("debug1: Server accepts key: "+path+" ED25519 SHA256:abc explicit\n"), 0o600)
+		case "old ssh":
+			os.WriteFile(filepath.Join(f.state, "ssh-version"), []byte("OpenSSH_8.2p1 Ubuntu-4ubuntu0.5"), 0o600)
 		}
 		f.withForm(nil, keyPassphrase, secret)
 		f.run("true")
