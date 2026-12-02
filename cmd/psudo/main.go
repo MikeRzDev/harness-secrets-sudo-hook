@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -54,6 +55,13 @@ password.
 Exit codes: the command's own code, or
   250  no password dialog available     251  dialog cancelled or timed out
   252  sudo rejected the password        255  SSH connection or login failed
+
+SSH keys:
+  psudo --ssh-add [-t seconds] <key file>
+  Loads the key into ssh-agent for that long (default: the password cache's
+  window, else 1 hour; at most 24 hours), so plain ssh, scp, rsync and git can
+  use it. A locked key's passphrase is asked in a dialog and checked first: a
+  wrong one exits 252 (WRONG PASSPHRASE), a cancel 251.
 
 Stored secrets (the command runs as you, not as root; see docs/secrets.md):
   psudo [-H <host>] --secret VAR=name [--secret-file VAR=name]... [--] <command> [args...]
@@ -173,6 +181,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
+	if len(args) > 0 && args[0] == "--ssh-add" {
+		return sshAdd(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && strings.HasPrefix(args[0], "--") && args[0] != "--" && !secretOption(args[0]) {
 		return admin(args, stdin, stdout, stderr)
 	}
@@ -277,6 +288,54 @@ func loadTTL() (int, error) {
 		return 0, err
 	}
 	return cache.LoadConfig(path)
+}
+
+// sshAdd is psudo --ssh-add [-t seconds] <key>: it loads an SSH key into
+// ssh-agent for that long (by default the password cache's window, or one
+// hour), asking for a locked key's passphrase in a dialog.
+func sshAdd(args []string, stdout, stderr io.Writer) int {
+	usageErr := func() int {
+		fmt.Fprintln(stderr, "psudo: usage: psudo --ssh-add [-t seconds] <key file>")
+		return runner.ExitUsage
+	}
+	seconds, key := 0, ""
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-t" && i+1 < len(args):
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n <= 0 {
+				return usageErr()
+			}
+			seconds = n
+			i++
+		case a == "--" && i+1 < len(args) && key == "":
+			key = args[i+1]
+			i++
+		case !strings.HasPrefix(a, "-") && key == "":
+			key = a
+		default:
+			return usageErr()
+		}
+	}
+	if key == "" {
+		return usageErr()
+	}
+	if seconds == 0 {
+		seconds = 3600
+		if ttl, err := loadTTL(); err == nil && ttl > 0 {
+			seconds = ttl
+		}
+	}
+	k := &runner.KeyAdder{
+		Title:  titleFor(harnessOf(executable()), "SSH key"),
+		SSHAdd: sysbin.Find("ssh-add"),
+		KeyGen: sysbin.Find("ssh-keygen"),
+		Env:    runner.SSHEnv(os.Environ()),
+		Ask:    prompt.System().Ask,
+		Stdout: stdout,
+		Stderr: stderr,
+	}
+	return k.Add(context.Background(), key, time.Duration(seconds)*time.Second)
 }
 
 func admin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

@@ -269,6 +269,38 @@ without the code. If that account has passwordless sudo, that means root
 without a dialog. It's the same trade-off as `ControlPersist` in your own ssh
 config. Run `psudo --ssh-logout` when you're done.
 
+### SSH keys with a passphrase, for plain ssh, scp, rsync and git
+
+psudo's own connection serves only psudo's commands. When plain `ssh`, `scp`,
+`rsync` or `git` needs a key that has a passphrase (to upload a file, for
+example), load the key into ssh-agent:
+
+```sh
+psudo --ssh-add ~/.ssh/deploy_key          # for the cache window (1 hour by default)
+psudo --ssh-add -t 600 ~/.ssh/deploy_key   # for 10 minutes; at most 24 hours
+```
+
+- A key without a passphrase is loaded with no dialog.
+- A locked key's passphrase is asked in a dialog titled **SSH key**, naming
+  the file and how long it stays loaded. It is checked with `ssh-keygen` first,
+  so a wrong one exits 252 (`WRONG PASSPHRASE`) at once; a cancel exits 251.
+- The key goes only to the system's ssh-agent. `SSH_AUTH_SOCK` must be a
+  socket you own. The program answering on it, as the kernel reports it, must
+  be an `ssh-agent` binary owned by root. Another program there could keep the
+  decrypted key, so psudo refuses it before asking anything. The dialog names
+  the agent. A Linux agent started by systemd socket activation (the socket
+  belongs to systemd) is refused too.
+- `ssh-add` gets the passphrase on stdin, never in arguments or the
+  environment, and always with a lifetime (`-t`), so the key never stays in
+  the agent for good. It runs with a fixed environment of its own.
+  `ssh-add -d <key file>` removes the key sooner.
+- Until then, any program running as you can use the key, as with any key in
+  ssh-agent.
+
+This replaces feeding a passphrase to `ssh-add` through `psudo --secret` and
+an `SSH_ASKPASS` script: `ssh-add` asks an askpass program again and again
+after a wrong passphrase, so that hangs with no dialog and no output.
+
 ## Password caching (opt-in)
 
 **Off by default**: every command shows the dialog. You can let commands reuse

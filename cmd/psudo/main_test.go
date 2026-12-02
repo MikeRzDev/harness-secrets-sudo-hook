@@ -18,7 +18,9 @@ import (
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{}, {"-u", "root", "id"}, {"-H"}, {"-H", "-oProxyCommand=x", "id"},
 		{"-H", "a b", "id"}, {"-H", "host"}, {"--"}, {"--bogus"}, {"--install=other"}, {"--hook=x"},
-		{"--version", "extra"}} {
+		{"--version", "extra"}, {"--ssh-add"}, {"--ssh-add", "-t"}, {"--ssh-add", "-t", "x", "k"},
+		{"--ssh-add", "-t", "0", "k"}, {"--ssh-add", "a", "b"}, {"--ssh-add", "-i", "k"},
+		{"--ssh-add", "-t", "90000", "/dev/null"}, {"--ssh-add", "/nonexistent/key"}} {
 		var out, errb bytes.Buffer
 		if code := run(args, strings.NewReader(""), &out, &errb); code != 2 {
 			t.Errorf("%q: exit %d", args, code)

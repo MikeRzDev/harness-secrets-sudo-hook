@@ -138,29 +138,13 @@ func KeyLabel(path string) string {
 	return shquote.VisibleLine(path)
 }
 
-// checkPassphrase reports whether pass unlocks the key at path: ssh-keygen -y
-// reads it from stdin (it has no terminal, and may not ask any other way) and
-// prints only the public key.
+// checkPassphrase reports whether pass unlocks the key at path (see
+// keyUnlocks).
 func (r *Runner) checkPassphrase(ctx context.Context, path string, pass []byte) bool {
 	if r.KeyGen == "" {
 		return true // ssh itself is the check
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, r.KeyGen, "-y", "-f", path)
-	env := []string{"SSH_ASKPASS_REQUIRE=never"}
-	for _, kv := range r.SSHEnv {
-		name, _, _ := strings.Cut(kv, "=")
-		if name != "DISPLAY" && name != "WAYLAND_DISPLAY" && name != "SSH_ASKPASS_REQUIRE" {
-			env = append(env, kv)
-		}
-	}
-	cmd.Env = env
-	cmd.Stdin = bytes.NewReader(append(append([]byte{}, pass...), '\n'))
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	// A session of its own has no terminal, so ssh-keygen reads stdin.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Run() == nil
+	return keyUnlocks(ctx, r.KeyGen, r.SSHEnv, path, pass)
 }
 
 // keySocket is where psudo's askpass mode, started by ssh during one
