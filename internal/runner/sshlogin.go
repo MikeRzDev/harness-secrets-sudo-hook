@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MikeRzDev/harness-secrets-sudo-hook/internal/cache"
+	"github.com/MikeRzDev/harness-secrets-sudo-hook/internal/prompt"
 )
 
 // AskpassHostEnv is set, with the host as its value, only on the ssh process
@@ -143,7 +145,13 @@ func (r *Runner) ssh(ctx context.Context, env []string, stderr io.Writer, args .
 //  3. an interactive login, when key authentication is not enough: ssh's own
 //     prompts (password, one-time code, key passphrase) go to a dialog, and
 //     psudo keeps the connection for Persist after its last use.
-func (r *Runner) connect(ctx context.Context, host string) ([]string, bool) {
+//
+// When key authentication fails because a key the server accepts is locked
+// (see lockedKeys), psudo asks for its passphrase before logging in, in one
+// dialog together with the sudo password when sudo returns a request for one
+// (nil: none is needed). That sudo password is returned; the passphrase goes
+// only to ssh, through askpass.
+func (r *Runner) connect(ctx context.Context, host string, sudo func() *prompt.Request) ([]string, bool, []byte) {
 	dir := ""
 	if r.ControlDir != nil {
 		if d, err := r.ControlDir(); err == nil {
@@ -153,18 +161,20 @@ func (r *Runner) connect(ctx context.Context, host string) ([]string, bool) {
 	if dir != "" {
 		check := append(sharedOpts(dir), "-O", "check", "--", host)
 		if r.ssh(ctx, r.SSHEnv, io.Discard, check...) == nil {
-			return sharedOpts(dir), true
+			return sharedOpts(dir), true, nil
 		}
 	}
 
+	// -v logs the keys the server would accept, which tells a locked key
+	// from one the server refuses. BatchMode never asks for anything.
 	var keyErr bytes.Buffer
-	if r.ssh(ctx, r.SSHEnv, &keyErr, SSHArgs(host, "true")...) == nil {
-		return nil, true
+	if r.ssh(ctx, r.SSHEnv, &keyErr, SSHArgs(host, "true", "-v")...) == nil {
+		return nil, true, nil
 	}
 	if dir == "" || r.Askpass == "" {
-		r.Stderr.Write(keyErr.Bytes())
+		r.Stderr.Write(withoutDebug(keyErr.Bytes()))
 		r.fail("cannot reach %s over SSH with key authentication; the command was not run", host)
-		return nil, false
+		return nil, false, nil
 	}
 
 	persist := r.Persist
@@ -174,15 +184,47 @@ func (r *Runner) connect(ctx context.Context, host string) ([]string, bool) {
 	token, err := newToken()
 	if err != nil {
 		r.fail("SSH FAILED: could not prepare the SSH login for %s. The command was not run.", host)
-		return nil, false
+		return nil, false, nil
 	}
 	tf, err := os.OpenFile(tokenFile(dir, token), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		r.fail("SSH FAILED: could not prepare the SSH login for %s. The command was not run.", host)
-		return nil, false
+		return nil, false, nil
 	}
 	tf.Close()
 	defer os.Remove(tokenFile(dir, token))
+
+	var typed []byte
+	if keys := lockedKeys(keyErr.Bytes()); len(keys) > 0 {
+		if ks, err := listenKeys(dir, token); err == nil {
+			defer ks.close()
+			var req *prompt.Request
+			if sudo != nil {
+				req = sudo()
+			}
+			typed, err = r.unlockKeys(ctx, host, keys, req, ks)
+			var wrong *wrongPassphrase
+			switch {
+			case errors.As(err, &wrong):
+				r.fail("WRONG PASSPHRASE: the passphrase for SSH key %s is wrong, so psudo did not log in to %s. "+
+					"The command was not run.", wrong.label, host)
+				return nil, false, nil
+			case errors.Is(err, prompt.ErrNoProvider):
+				r.fail("no password dialog is available (a logged-in desktop session is required)")
+				return nil, false, nil
+			case err != nil && !errors.Is(err, errNoForm):
+				r.fail("SSH FAILED: the dialog for the SSH key passphrase of %s was cancelled or timed out. "+
+					"The command was not run.", host)
+				return nil, false, nil
+			}
+		}
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			zero(typed)
+		}
+	}()
 	env := append(append([]string(nil), r.SSHEnv...),
 		"SSH_ASKPASS="+r.Askpass, "SSH_ASKPASS_REQUIRE=force", AskpassHostEnv+"="+host, AskpassTokenEnv+"="+token,
 		AskpassUserEnv+"="+r.Account(ctx, host))
@@ -196,17 +238,20 @@ func (r *Runner) connect(ctx context.Context, host string) ([]string, bool) {
 		r.Stderr.Write(loginErr.Bytes())
 		r.fail("SSH FAILED: could not connect to or log in to %s (ssh's reason is above; an SSH login "+
 			"dialog that was cancelled, timed out or answered wrongly ends here too). The command was not run.", host)
-		return nil, false
+		return nil, false, nil
 	}
 	r.fail("logged in to %s over SSH; psudo keeps this connection for %d minutes after its last use "+
 		"(psudo --ssh-logout closes it now)", host, int(persist/time.Minute))
-	return sharedOpts(dir), true
+	ok = true
+	return sharedOpts(dir), true, typed
 }
 
 // Connect is connect for other transports that reuse psudo's SSH logins. It
 // returns the extra ssh options and false when the host cannot be reached.
+// A locked SSH key's passphrase is asked on its own there: nothing else is.
 func (r *Runner) Connect(ctx context.Context, host string) ([]string, bool) {
-	return r.connect(ctx, host)
+	opts, ok, _ := r.connect(ctx, host, nil)
+	return opts, ok
 }
 
 // CloseShared ends every SSH connection psudo keeps in dir and returns how

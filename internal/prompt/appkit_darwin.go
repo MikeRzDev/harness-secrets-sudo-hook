@@ -14,6 +14,8 @@ typedef struct {
 	int outcome;
 	int button;
 	char *answer;
+	char **answers; // a form's answers, nanswers of them
+	int nanswers;
 } psudo_result;
 
 // PsudoDialog draws one Dialog exactly as given: buttons in order, the
@@ -28,6 +30,7 @@ typedef struct {
 @property BOOL ask;
 @property BOOL hidden;
 @property(copy) NSArray<NSString *> *buttons;
+@property(copy) NSArray<NSString *> *fields;
 @property NSInteger defaultButton;
 @property NSInteger cancelButton;
 @property NSInteger seconds;
@@ -77,7 +80,27 @@ typedef struct {
 	}
 
 	NSTextField *field = nil;
-	if (self.ask) {
+	NSMutableArray<NSSecureTextField *> *formFields = [NSMutableArray array];
+	if (self.fields.count > 0) {
+		// A form: a label and a hidden field per answer, top to bottom.
+		CGFloat width = 340, row = 48;
+		NSInteger count = (NSInteger)self.fields.count;
+		NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, count * row)];
+		for (NSInteger i = 0; i < count; i++) {
+			CGFloat y = (count - 1 - i) * row;
+			NSTextField *label = [NSTextField labelWithString:self.fields[(NSUInteger)i]];
+			label.frame = NSMakeRect(0, y + 24, width, 18);
+			NSSecureTextField *f = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, y, width, 22)];
+			[view addSubview:label];
+			[view addSubview:f];
+			if (i > 0) {
+				formFields[(NSUInteger)(i - 1)].nextKeyView = f;
+			}
+			[formFields addObject:f];
+		}
+		alert.accessoryView = view;
+		alert.window.initialFirstResponder = formFields[0];
+	} else if (self.ask) {
 		NSRect frame = NSMakeRect(0, 0, 280, 24);
 		field = self.hidden ? [[NSSecureTextField alloc] initWithFrame:frame] : [[NSTextField alloc] initWithFrame:frame];
 		alert.accessoryView = field;
@@ -102,6 +125,8 @@ typedef struct {
 	result.outcome = 1;
 	result.button = 0;
 	result.answer = NULL;
+	result.answers = NULL;
+	result.nanswers = 0;
 	if (self.gaveUp) {
 		result.outcome = 2;
 	} else {
@@ -113,6 +138,14 @@ typedef struct {
 			if (field != nil) {
 				const char *s = field.stringValue.UTF8String;
 				result.answer = strdup(s != NULL ? s : "");
+			}
+			if (formFields.count > 0) {
+				result.nanswers = (int)formFields.count;
+				result.answers = calloc(formFields.count, sizeof(char *));
+				for (NSUInteger i = 0; i < formFields.count; i++) {
+					const char *s = formFields[i].stringValue.UTF8String;
+					result.answers[i] = strdup(s != NULL ? s : "");
+				}
 			}
 		}
 	}
@@ -131,8 +164,8 @@ static NSString *psudo_string(const char *s) {
 
 // psudo_show must run on the main thread (psudo locks it in an init).
 static psudo_result psudo_show(const char *title, const char *text, int ask, int hidden,
-		const char **buttons, int n, int def, int cancel, int seconds) {
-	psudo_result unavailable = {3, 0, NULL};
+		const char **buttons, int n, const char **fields, int nfields, int def, int cancel, int seconds) {
+	psudo_result unavailable = {3, 0, NULL, NULL, 0};
 	@autoreleasepool {
 		NSApplication *app = [NSApplication sharedApplication];
 		if (app == nil) {
@@ -149,6 +182,11 @@ static psudo_result psudo_show(const char *title, const char *text, int ask, int
 			[labels addObject:psudo_string(buttons[i])];
 		}
 		d.buttons = labels;
+		NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:(NSUInteger)nfields];
+		for (int i = 0; i < nfields; i++) {
+			[names addObject:psudo_string(fields[i])];
+		}
+		d.fields = names;
 		d.defaultButton = def;
 		d.cancelButton = cancel;
 		d.seconds = seconds;
@@ -167,6 +205,17 @@ static void psudo_free_answer(char *s) {
 		free(s);
 	}
 }
+
+static char *psudo_answer_at(char **answers, int i) { return answers[i]; }
+
+static void psudo_free_answers(char **answers, int n) {
+	if (answers != NULL) {
+		for (int i = 0; i < n; i++) {
+			psudo_free_answer(answers[i]);
+		}
+		free(answers);
+	}
+}
 */
 import "C"
 
@@ -182,9 +231,15 @@ func render(d Dialog) Result {
 		labels[i] = C.CString(b)
 		defer C.free(unsafe.Pointer(labels[i]))
 	}
-	cbuttons := (**C.char)(C.malloc(C.size_t(len(labels)) * C.size_t(unsafe.Sizeof(labels[0]))))
+	cbuttons := cStrings(labels)
 	defer C.free(unsafe.Pointer(cbuttons))
-	copy(unsafe.Slice(cbuttons, len(labels)), labels)
+	names := make([]*C.char, len(d.Fields))
+	for i, f := range d.Fields {
+		names[i] = C.CString(f)
+		defer C.free(unsafe.Pointer(names[i]))
+	}
+	cfields := cStrings(names)
+	defer C.free(unsafe.Pointer(cfields))
 
 	b2i := func(b bool) C.int {
 		if b {
@@ -193,7 +248,7 @@ func render(d Dialog) Result {
 		return 0
 	}
 	r := C.psudo_show(title, text, b2i(d.Kind == KindAsk), b2i(d.Hidden), cbuttons, C.int(len(labels)),
-		C.int(d.Default), C.int(d.Cancel), C.int(d.Seconds))
+		cfields, C.int(len(names)), C.int(d.Default), C.int(d.Cancel), C.int(d.Seconds))
 	res := Result{Button: int(r.button)}
 	switch r.outcome {
 	case 0:
@@ -209,5 +264,19 @@ func render(d Dialog) Result {
 		res.Answer = C.GoString(r.answer)
 		C.psudo_free_answer(r.answer)
 	}
+	if r.answers != nil {
+		for i := 0; i < int(r.nanswers); i++ {
+			res.Answers = append(res.Answers, C.GoString(C.psudo_answer_at(r.answers, C.int(i))))
+		}
+		C.psudo_free_answers(r.answers, r.nanswers)
+	}
 	return res
+}
+
+// cStrings copies ss into a C array (at least one slot, so it is never NULL);
+// the caller frees it.
+func cStrings(ss []*C.char) **C.char {
+	arr := (**C.char)(C.malloc(C.size_t(max(len(ss), 1)) * C.size_t(unsafe.Sizeof((*C.char)(nil)))))
+	copy(unsafe.Slice(arr, max(len(ss), 1)), ss)
+	return arr
 }

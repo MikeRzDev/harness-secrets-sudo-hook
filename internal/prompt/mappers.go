@@ -27,6 +27,9 @@ func (e Env) backends(d Dialog) ([]backend, error) {
 		if e.App != "" {
 			bs = append(bs, appBackend(e.App, d))
 		}
+		if d.Kind == KindForm {
+			return append(bs, osascriptFormBackend(d)), nil
+		}
 		return append(bs, osascriptBackend(d)), nil
 	case "linux":
 		display, wayland := e.Getenv("DISPLAY"), e.Getenv("WAYLAND_DISPLAY")
@@ -34,7 +37,13 @@ func (e Env) backends(d Dialog) ([]backend, error) {
 			return nil, ErrNoProvider
 		}
 		if p := e.Find("zenity"); p != "" {
+			if d.Kind == KindForm {
+				return []backend{zenityFormBackend(p, d)}, nil
+			}
 			return []backend{zenityBackend(p, d)}, nil
+		}
+		if d.Kind == KindForm {
+			return nil, ErrNoProvider // AskForm asks field by field instead
 		}
 		if p := e.Find("kdialog"); p != "" {
 			return []backend{kdialogBackend(p, d)}, nil

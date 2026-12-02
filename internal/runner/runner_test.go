@@ -42,6 +42,13 @@ func TestMain(m *testing.M) {
 		if !runner.AskpassAuthorized(ctl, os.Getenv(runner.AskpassTokenEnv)) {
 			os.Exit(3)
 		}
+		// A key passphrase typed in psudo's form comes from the runner,
+		// without a dialog of its own.
+		if pass, ok := runner.KeyPassphrase(ctl, os.Getenv(runner.AskpassTokenEnv), os.Args[1]); ok {
+			logCall("askpass-form.log")
+			fmt.Println(string(pass))
+			os.Exit(0)
+		}
 		typed, err := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "otp-typed"))
 		if err != nil {
 			os.Exit(1)
@@ -201,6 +208,9 @@ func fakeSSH() int {
 		if !found {
 			user = "test"
 		}
+		if u, err := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "ssh-user")); err == nil {
+			user = string(u)
+		}
 		// A test changes the rest of the configuration in state/ssh-config.
 		more, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "ssh-config"))
 		fmt.Printf("host %s\nuser %s\nport 22\n%s", args[2], user, more)
@@ -209,10 +219,14 @@ func fakeSSH() int {
 	logCall("ssh.log")
 	opts := map[string]string{}
 	control := ""
+	verbose := false
 	i := 0
 	for i < len(args) && args[i] != "--" {
 		switch args[i] {
 		case "-T":
+			i++
+		case "-v":
+			verbose = true
 			i++
 		case "-o":
 			k, v, _ := strings.Cut(args[i+1], "=")
@@ -259,6 +273,35 @@ func fakeSSH() int {
 			return 255
 		}
 		os.WriteFile(socket, nil, 0o600)
+	case host == "locked" && opts["ControlMaster"] == "yes":
+		// Interactive login with a key whose file has a passphrase: ssh asks
+		// for it through SSH_ASKPASS, naming the file (cut at 100 bytes).
+		if opts["BatchMode"] == "yes" || os.Getenv("SSH_ASKPASS_REQUIRE") != "force" {
+			return 255
+		}
+		key, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-key"))
+		want, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-pass"))
+		name := string(key)
+		if len(name) > 100 {
+			name = name[:100]
+		}
+		out, err := exec.Command(os.Getenv("SSH_ASKPASS"), "Enter passphrase for key '"+name+"': ").Output()
+		if err != nil || string(out) != string(want)+"\n" {
+			fmt.Fprintln(os.Stderr, "test@locked: Permission denied (publickey).")
+			return 255
+		}
+		os.WriteFile(socket, nil, 0o600)
+	case host == "locked" && !shared:
+		// Key authentication in BatchMode: the server accepts the key, and
+		// ssh gives it up without asking for its passphrase.
+		if verbose {
+			key, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-key"))
+			held, _ := os.ReadFile(filepath.Join(os.Getenv("PSUDO_STATE"), "locked-held"))
+			fmt.Fprintf(os.Stderr, "debug1: Will attempt key: %s ED25519 SHA256:abc explicit%s\n", key, held)
+			fmt.Fprintf(os.Stderr, "debug1: Server accepts key: %s ED25519 SHA256:abc explicit%s\n", key, held)
+		}
+		fmt.Fprintln(os.Stderr, "test@locked: Permission denied (publickey).")
+		return 255
 	case host == "otp" && !shared:
 		fmt.Fprintln(os.Stderr, "test@otp: Permission denied (keyboard-interactive).")
 		return 255
@@ -321,6 +364,7 @@ type fixture struct {
 	asks     []prompt.Request
 	answer   string
 	askErr   error
+	forms    []prompt.Form
 }
 
 func wrapper(t *testing.T, dir, name, kind, state string) string {
@@ -663,6 +707,11 @@ func TestSSHInvocation(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("ssh calls %d", len(calls))
 	}
+	// The key-only check also logs (-v) which keys the server accepts.
+	if c := calls[0].Argv; len(c) < 6 || c[5] != "-v" {
+		t.Fatalf("key check argv %q", c)
+	}
+	calls[0].Argv = append(append([]string{}, calls[0].Argv[:5]...), calls[0].Argv[6:]...)
 	for _, c := range calls {
 		if !reflect.DeepEqual(c.Argv[:7], []string{"-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", "example-host"}) {
 			t.Fatalf("ssh argv %q", c.Argv)
@@ -1090,7 +1139,8 @@ func testShell() string {
 // TestRealOpenSSHInteractiveLogin runs the interactive login against a real
 // sshd. It is opt-in: PSUDO_SSHLAB_CONFIG names an ssh_config with a host
 // "lab" whose key has the passphrase in PSUDO_SSHLAB_PASSPHRASE, so key
-// authentication alone (BatchMode) fails, as it does for a TOTP host.
+// authentication alone (BatchMode) fails. psudo detects the locked key and
+// asks for its passphrase in one form with the password for the command.
 func TestRealOpenSSHInteractiveLogin(t *testing.T) {
 	cfg := os.Getenv("PSUDO_SSHLAB_CONFIG")
 	if cfg == "" {
@@ -1101,7 +1151,9 @@ func TestRealOpenSSHInteractiveLogin(t *testing.T) {
 	sshWrap := filepath.Join(base, "real-ssh")
 	os.WriteFile(sshWrap, []byte("#!/bin/sh\nexec /usr/bin/ssh -F "+shquote.Quote(cfg)+" \"$@\"\n"), 0o700)
 	f.r.SSH = sshWrap
-	f.interactive(os.Getenv("PSUDO_SSHLAB_PASSPHRASE"))
+	f.interactive("")
+	f.withForm(nil, os.Getenv("PSUDO_SSHLAB_PASSPHRASE"), secret)
+	f.r.KeyGen = "/usr/bin/ssh-keygen"
 	ctl := fmt.Sprintf("/tmp/psudo-lab-%d", os.Getpid())
 	os.Mkdir(ctl, 0o700)
 	os.WriteFile(filepath.Join(f.state, "ctl-dir"), []byte(ctl), 0o600)
@@ -1124,8 +1176,190 @@ func TestRealOpenSSHInteractiveLogin(t *testing.T) {
 	if n := strings.Count(f.read("askpass.log"), "\n"); n != 1 {
 		t.Fatalf("askpass ran %d times, want 1 (the second command must reuse the connection)", n)
 	}
+	if n := strings.Count(f.read("askpass-form.log"), "\n"); n != 1 || len(f.forms) != 1 || len(f.forms[0].Fields) != 2 || len(f.asks) != 1 {
+		t.Fatalf("passphrase from the form %d, forms %+v, separate dialogs %d", n, f.forms, len(f.asks))
+	}
 	if n, err := runner.CloseShared("/usr/bin/ssh", ctl); err != nil || n != 1 {
 		t.Fatalf("CloseShared closed %d, %v", n, err)
 	}
 	f.assertNoLeak()
+}
+
+const keyPassphrase = "open sesame"
+
+// lockedKey makes the host "locked" log in with a new key file at
+// state/id_locked, encrypted with keyPassphrase unless plain, and enables the
+// interactive login with a control directory short enough for a socket.
+func (f *fixture) lockedKey(plain bool) string {
+	f.t.Helper()
+	keygen := "/usr/bin/ssh-keygen"
+	if !exists(keygen) {
+		f.t.Skip("ssh-keygen is not installed")
+	}
+	path := filepath.Join(f.state, "id_locked")
+	pass := keyPassphrase
+	if plain {
+		pass = ""
+	}
+	if out, err := exec.Command(keygen, "-q", "-t", "ed25519", "-N", pass, "-C", "", "-f", path).CombinedOutput(); err != nil {
+		f.t.Fatalf("ssh-keygen: %v %s", err, out)
+	}
+	os.WriteFile(filepath.Join(f.state, "locked-key"), []byte(path), 0o600)
+	os.WriteFile(filepath.Join(f.state, "locked-pass"), []byte(keyPassphrase), 0o600)
+	f.interactive("")
+	ctl, err := os.MkdirTemp("/tmp", "pk")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { os.RemoveAll(ctl) })
+	os.WriteFile(filepath.Join(f.state, "ctl-dir"), []byte(ctl), 0o600)
+	f.r.ControlDir = func() (string, error) { return ctl, nil }
+	f.r.KeyGen = keygen
+	f.r.LoginTitle = "SSH login (test)"
+	return path
+}
+
+// withForm answers psudo's forms with answers, or with err.
+func (f *fixture) withForm(err error, answers ...string) {
+	f.r.AskForm = func(_ context.Context, form prompt.Form) ([][]byte, error) {
+		f.forms = append(f.forms, form)
+		if err != nil {
+			return nil, err
+		}
+		var out [][]byte
+		for _, a := range answers[:min(len(answers), len(form.Fields))] {
+			out = append(out, []byte(a))
+		}
+		return out, nil
+	}
+}
+
+// A key the server accepts but whose file is locked is detected before
+// anything is asked, and its passphrase is asked in one dialog with the sudo
+// password. The passphrase goes to ssh only; no other dialog appears.
+func TestLockedKeyIsAskedWithTheSudoPassword(t *testing.T) {
+	f := newFixture(t, "locked")
+	path := f.lockedKey(false)
+	f.withForm(nil, keyPassphrase, secret)
+	if code := f.run("echo", "hi"); code != 0 || f.out.String() != "hi\n" {
+		t.Fatalf("exit %d stdout %q stderr %q", code, f.out.String(), f.err.String())
+	}
+	if len(f.forms) != 1 || len(f.asks) != 0 {
+		t.Fatalf("forms %d sudo dialogs %d, want one form and nothing else", len(f.forms), len(f.asks))
+	}
+	form := f.forms[0]
+	label := runner.KeyLabel(path)
+	if !reflect.DeepEqual(form.Fields, []string{"Passphrase of SSH key " + label, "Sudo password of test on locked"}) ||
+		form.Title != f.r.Title ||
+		!strings.HasPrefix(form.Text, "Host: locked\nUser: test\n\nCommand:\necho hi\n\nThe SSH key "+label+" on this computer is locked.") {
+		t.Fatalf("form %+v", form)
+	}
+	if n := strings.Count(f.read("askpass-form.log"), "\n"); n != 1 {
+		t.Fatalf("passphrase answered from the form %d times, want 1", n)
+	}
+	if strings.Contains(f.read("ssh.log"), keyPassphrase) || strings.Contains(f.err.String(), "debug1") {
+		t.Fatal("passphrase in ssh's argv or environment, or ssh's debug log shown")
+	}
+	if left, _ := filepath.Glob(filepath.Join(f.read("ctl-dir"), "k-*")); len(left) != 0 {
+		t.Fatalf("passphrase socket left behind: %q", left)
+	}
+	f.assertNoLeak()
+}
+
+// With a fresh cached sudo password, or for root, the form asks only for the
+// passphrase.
+func TestLockedKeyFormLeavesOutAnUnneededSudoPassword(t *testing.T) {
+	for _, host := range []string{"locked", "root@locked"} {
+		f := newFixture(t, "locked")
+		f.lockedKey(false)
+		f.withForm(nil, keyPassphrase, "unused")
+		store := &memStore{record: &cache.Record{Password: secret, CreatedAt: 999, TTLSeconds: 7200}}
+		if host == "locked" {
+			f.r.HostStore = func(string) (cache.Store, error) { return store, nil }
+		} else {
+			os.WriteFile(filepath.Join(f.state, "ssh-user"), []byte("root"), 0o600)
+		}
+		f.r.Run(context.Background(), "locked", []string{"true"})
+		if len(f.forms) != 1 || len(f.forms[0].Fields) != 1 || (host == "locked" && len(f.asks) != 0) {
+			t.Fatalf("%s: forms %+v asks %d stderr %q", host, f.forms, len(f.asks), f.err.String())
+		}
+	}
+}
+
+// No passphrase is asked when none is needed: the key is in ssh-agent, or
+// its file is not encrypted. ssh's own prompts then come as before.
+func TestNoPassphraseWhenNoneIsNeeded(t *testing.T) {
+	for name, plain := range map[string]bool{"agent": false, "plain": true} {
+		f := newFixture(t, "locked")
+		f.lockedKey(plain)
+		if name == "agent" {
+			os.WriteFile(filepath.Join(f.state, "locked-held"), []byte(" agent"), 0o600)
+		}
+		f.withForm(nil, keyPassphrase, secret)
+		f.run("true")
+		if len(f.forms) != 0 {
+			t.Fatalf("%s: a passphrase was asked: %+v", name, f.forms)
+		}
+		if f.read("askpass.log") == "" {
+			t.Fatalf("%s: ssh's own prompt did not get a dialog", name)
+		}
+	}
+}
+
+// A wrong passphrase is caught before psudo logs in; nothing is sent.
+func TestWrongKeyPassphrase(t *testing.T) {
+	f := newFixture(t, "locked")
+	f.lockedKey(false)
+	f.withForm(nil, "not it", secret)
+	if code := f.run("touch", filepath.Join(f.state, "ran")); code != runner.ExitSSHFailed ||
+		!strings.Contains(f.err.String(), "psudo: WRONG PASSPHRASE: the passphrase for SSH key") {
+		t.Fatalf("exit %d stderr %q", code, f.err.String())
+	}
+	if exists(filepath.Join(f.state, "ran")) || strings.Contains(f.read("ssh.log"), "ControlMaster=yes") ||
+		f.read("askpass.log") != "" {
+		t.Fatal("psudo logged in or ran the command after a wrong passphrase")
+	}
+}
+
+func TestCancelledKeyPassphraseForm(t *testing.T) {
+	f := newFixture(t, "locked")
+	f.lockedKey(false)
+	f.withForm(prompt.ErrCancelled)
+	if code := f.run("true"); code != runner.ExitSSHFailed || len(f.asks) != 0 ||
+		!strings.Contains(f.err.String(), "SSH key passphrase of locked was cancelled") {
+		t.Fatalf("exit %d asks %d stderr %q", code, len(f.asks), f.err.String())
+	}
+	if strings.Contains(f.read("ssh.log"), "ControlMaster=yes") {
+		t.Fatal("psudo logged in after the form was cancelled")
+	}
+}
+
+// Other transports (psudo --secret -H) get the passphrase alone, titled as
+// an SSH login.
+func TestConnectAsksOnlyForThePassphrase(t *testing.T) {
+	f := newFixture(t, "locked")
+	f.lockedKey(false)
+	f.withForm(nil, keyPassphrase)
+	if _, ok := f.r.Connect(context.Background(), "locked"); !ok {
+		t.Fatalf("stderr %q", f.err.String())
+	}
+	if len(f.forms) != 1 || len(f.forms[0].Fields) != 1 || f.forms[0].Title != "SSH login (test)" ||
+		strings.Contains(f.forms[0].Text, "sudo") {
+		t.Fatalf("forms %+v", f.forms)
+	}
+}
+
+// Without a form dialog, each field gets a dialog of its own, in order.
+func TestLockedKeyWithoutFormAsksFieldByField(t *testing.T) {
+	f := newFixture(t, "locked")
+	f.lockedKey(false)
+	answers := []string{keyPassphrase, secret}
+	f.r.Ask = func(_ context.Context, req prompt.Request) ([]byte, error) {
+		f.asks = append(f.asks, req)
+		return []byte(answers[len(f.asks)-1]), nil
+	}
+	if code := f.run("echo", "hi"); code != 0 || len(f.asks) != 2 ||
+		!strings.HasSuffix(f.asks[0].Text, "(1 of 2)") || !strings.HasSuffix(f.asks[1].Text, "Sudo password of test on locked (2 of 2)") {
+		t.Fatalf("exit %d asks %+v stderr %q", code, f.asks, f.err.String())
+	}
 }

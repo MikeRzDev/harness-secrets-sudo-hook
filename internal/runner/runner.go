@@ -151,6 +151,14 @@ type Runner struct {
 	LocalEnv   []string
 	SSHEnv     []string
 	Ask        prompt.Asker
+	// AskForm shows several hidden fields in one dialog: the passphrase of a
+	// locked SSH key with the sudo password. nil asks field by field with Ask.
+	AskForm prompt.FormAsker
+	// KeyGen is ssh-keygen, which checks a typed key passphrase before ssh
+	// gets it. "" leaves that check to ssh.
+	KeyGen string
+	// LoginTitle titles a form that asks only for SSH key passphrases.
+	LoginTitle string
 
 	// Interactive SSH login (see connect). A nil ControlDir or an empty
 	// Askpass means key authentication only.
@@ -278,16 +286,15 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 	// account ssh logs in as on host.
 	account := cache.Account()
 	openStore := r.Store
+	// typed is a sudo password asked together with an SSH key passphrase,
+	// before the connection (see connect).
+	var typed []byte
+	defer func() { zero(typed) }()
 	if remote {
 		if r.SSH == "" {
 			r.fail("ssh is not installed")
 			return ExitSSHFailed
 		}
-		opts, ok := r.connect(ctx, host)
-		if !ok {
-			return ExitSSHFailed
-		}
-		sshOpts = opts
 		// A host's password is cached only under the key of the exact
 		// account and connection it is typed for. Without a key, nothing is
 		// cached.
@@ -297,6 +304,21 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 		if key != "" && r.HostStore != nil {
 			openStore = func() (cache.Store, error) { return r.HostStore(key) }
 		}
+		// When a locked SSH key must be unlocked to log in, the sudo password
+		// is asked in the same dialog, unless no sudo password will be
+		// needed: the account is root, or a cached one is still fresh.
+		sudo := func() *prompt.Request {
+			if account == "root" || r.cached(openStore) {
+				return nil
+			}
+			return &prompt.Request{Title: r.Title, Host: host, User: account,
+				Command: shquote.Visible(shquote.Join(argv)), Timeout: prompt.DefaultTimeout}
+		}
+		opts, ok, pw := r.connect(ctx, host, sudo)
+		if !ok {
+			return ExitSSHFailed
+		}
+		sshOpts, typed = opts, pw
 	}
 
 	release := func() {}
@@ -353,6 +375,12 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 		}
 	}
 
+	if typed != nil {
+		// Typed just now, so it goes ahead of a cached one, which it replaces
+		// once sudo accepts it.
+		zero(password)
+		password, typed, fromCache = typed, nil, false
+	}
 	defer func() { zero(password) }()
 	if ctx.Err() != nil {
 		r.fail("interrupted; the command was not run")
@@ -408,7 +436,7 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 		return exitCode(cmd.ProcessState)
 	}
 	sent := status == StatusReady && !overflow
-	if sent && !fromCache {
+	if sent && password == nil {
 		// The dialog opens only once the target has said it needs the
 		// password. The script waits on stdin meanwhile; on a cancel it is
 		// killed, and it exits by itself if stdin closes without a line.
@@ -496,6 +524,25 @@ func (r *Runner) Run(ctx context.Context, host string, argv []string) int {
 		r.fail("AUTHENTICATION FAILED: %s did not report an authentication result (exit %d). The command was not run.", target, code)
 	}
 	return ExitAuthFailed
+}
+
+// cached reports, without reading the password, whether open holds one
+// that is still fresh. It only decides whether a dialog includes a field for
+// the sudo password; Run reads the cache itself, under the lock.
+func (r *Runner) cached(open func() (cache.Store, error)) bool {
+	if open == nil || r.TTL == nil || r.Now == nil {
+		return false
+	}
+	ttl, err := r.TTL()
+	if err != nil || ttl <= 0 {
+		return false
+	}
+	store, err := open()
+	if err != nil {
+		return false
+	}
+	meta, err := store.Metadata()
+	return err == nil && cache.Fresh(meta, ttl, float64(r.Now().UnixNano())/1e9)
 }
 
 // awaitStatus forwards output that precedes the status line and returns the

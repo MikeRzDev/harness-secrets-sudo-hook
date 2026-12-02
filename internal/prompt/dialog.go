@@ -20,6 +20,7 @@ type Dialog struct {
 	Title   string   `json:"title"`
 	Text    string   `json:"text"`             // shown verbatim, as data
 	Hidden  bool     `json:"hidden,omitempty"` // Ask: the answer is typed hidden
+	Fields  []string `json:"fields,omitempty"` // Form: the label of each hidden answer
 	Buttons []string `json:"buttons"`          // left to right
 	Default int      `json:"default"`          // the button Return presses
 	Cancel  int      `json:"cancel"`           // the button Escape presses, or -1
@@ -34,13 +35,16 @@ const (
 	KindAsk Kind = "ask"
 	// KindChoose asks for one of its buttons.
 	KindChoose Kind = "choose"
+	// KindForm asks for several hidden answers, one per field.
+	KindForm Kind = "form"
 )
 
 // Result is what a backend reports, whatever the backend.
 type Result struct {
-	Outcome Outcome `json:"outcome"`
-	Answer  string  `json:"answer,omitempty"` // KindAsk, when answered
-	Button  int     `json:"button"`           // the button pressed, when answered
+	Outcome Outcome  `json:"outcome"`
+	Answer  string   `json:"answer,omitempty"`  // KindAsk, when answered
+	Answers []string `json:"answers,omitempty"` // KindForm, when answered, one per field
+	Button  int      `json:"button"`            // the button pressed, when answered
 }
 
 // Outcome is how a dialog ended.
@@ -199,10 +203,21 @@ var errButtons = errors.New("a choice needs 2 or 3 buttons")
 // check rejects a dialog that a backend could not draw as defined. The
 // psudo.app helper checks again, since its dialog arrives over a pipe.
 func (d Dialog) check() error {
+	if (d.Kind == KindForm) != (len(d.Fields) > 0) {
+		return errors.New("fields belong to a form, and a form needs them")
+	}
 	switch d.Kind {
-	case KindAsk:
+	case KindAsk, KindForm:
 		if len(d.Buttons) != 2 || d.Cancel < 0 {
 			return errors.New("an answer dialog needs two buttons and a cancel button")
+		}
+		if len(d.Fields) > maxFields {
+			return errors.New("a form has at most 4 fields")
+		}
+		for _, f := range d.Fields {
+			if strings.TrimSpace(f) == "" || strings.ContainsAny(f, "\n\r\x00") {
+				return errors.New("a form field needs a label of one line")
+			}
 		}
 	case KindChoose:
 		if len(d.Buttons) < 2 || len(d.Buttons) > 3 {

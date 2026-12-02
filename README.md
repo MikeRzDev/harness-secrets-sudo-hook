@@ -47,7 +47,8 @@ aliases in `~/.ssh/config`. The password travels inside the SSH connection,
 never on a command line. Hosts that ask for more than a key at login (a one-time
 code, a password, a key passphrase) work too: ssh's question appears in a
 dialog, and harness-secrets-sudo-hook keeps the connection open briefly so you don't type the code
-for every command. A host you log in to as root (`psudo -H root@<host>`, as on
+for every command. A locked SSH key is detected before anything is asked, and its
+passphrase is asked in the same dialog as the sudo password. A host you log in to as root (`psudo -H root@<host>`, as on
 Proxmox, which has no sudo) needs no sudo at all: the command runs directly,
 with no dialog. An account with passwordless sudo (`NOPASSWD`, as cloud images
 set up for their default user) also gets no dialog, with classic sudo and with
@@ -70,6 +71,7 @@ can report the problem instead of trying workarounds.
 | Disk | Never in a plaintext file. With the opt-in cache (off by default, see below), the OS credential store holds it. |
 | Wrong password | Reported as `WRONG PASSWORD`, never retried automatically, so you don't hit the host's lockout. |
 | SSH login codes | Typed into an **SSH login** dialog and passed straight to ssh. They are never stored. |
+| SSH key passphrases | Typed in the same dialog as the sudo password, checked with `ssh-keygen`, and handed to ssh once through askpass. They are never stored. |
 
 **What harness-secrets-sudo-hook can't protect against.** harness-secrets-sudo-hook keeps the password away from the
 model. It can't defend against a hostile program already running under your user
@@ -236,10 +238,21 @@ Some hosts ask for more than a key at SSH login. Nothing has to be set up per
 host:
 
 1. harness-secrets-sudo-hook first tries your `~/.ssh/config` with keys only.
-2. If that fails, harness-secrets-sudo-hook logs in itself. Each question ssh asks (for example
+2. If that fails because a key the host accepts is locked (its file has a
+   passphrase and ssh-agent does not hold it), harness-secrets-sudo-hook asks
+   for the passphrase **in the same dialog as the sudo password**, before it
+   connects. It knows this from that keys-only try, which asks nothing:
+   `ssh -v` logs each key the server would accept. No passphrase is asked for
+   a key that ssh-agent holds, a key without a passphrase, or a key the host
+   refuses. The sudo field is left out when no sudo password is needed (a
+   fresh cached one, or a login as root), and `psudo --secret … -H` asks for
+   the passphrase alone. The passphrase is checked with `ssh-keygen -y` first,
+   so a wrong one exits 255 (`WRONG PASSPHRASE`) before anything connects. It
+   only unlocks the key on this computer for ssh, and is never stored.
+3. Otherwise harness-secrets-sudo-hook logs in itself. Each question ssh asks (for example
    `Verification code:`) appears in a dialog titled **SSH login**, naming the
    host. The answer goes straight to ssh and is never stored.
-3. harness-secrets-sudo-hook keeps that connection for **30 minutes after its last use**, so later
+4. harness-secrets-sudo-hook keeps that connection for **30 minutes after its last use**, so later
    commands to that host only show the sudo dialog. `psudo --ssh-logout`
    closes it now.
 

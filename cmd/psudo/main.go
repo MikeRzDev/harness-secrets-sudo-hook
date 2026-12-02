@@ -46,7 +46,10 @@ password is entered in a desktop dialog that shows the host, the user whose
 password it is (on <host>, the account ssh logs in as) and the command; it is
 never printed or passed in arguments. If <host> needs more than a key to log in
 (a password, a one-time code, a key passphrase), ssh's prompts appear in a
-dialog too, and the connection is kept for 30 minutes after its last use.
+dialog too, and the connection is kept for 30 minutes after its last use. A
+locked SSH key (its file has a passphrase and ssh-agent does not hold it) is
+detected first, and its passphrase is asked in the same dialog as the sudo
+password.
 
 Exit codes: the command's own code, or
   250  no password dialog available     251  dialog cancelled or timed out
@@ -155,6 +158,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "psudo: refused to show an SSH login dialog that psudo did not start")
 			return 1
 		}
+		// A key passphrase typed in psudo's form, together with the sudo
+		// password, comes from the runner: no second dialog.
+		if len(args) > 0 {
+			if pass, ok := runner.KeyPassphrase(dir, os.Getenv(runner.AskpassTokenEnv), args[0]); ok {
+				stdout.Write(append(pass, '\n'))
+				prompt.Zero(pass)
+				return 0
+			}
+		}
 		return askpass(prompt.System().Ask, os.Getenv, host, args, stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
@@ -232,6 +244,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		LocalEnv:   runner.LocalEnv(os.Environ()),
 		SSHEnv:     runner.SSHEnv(os.Environ()),
 		Ask:        prompt.System().Ask,
+		AskForm:    prompt.System().AskForm,
+		KeyGen:     sysbin.Find("ssh-keygen"),
+		LoginTitle: titleFor(harness, "SSH login"),
 		ControlDir: runner.ControlDir,
 		Askpass:    exe,
 		Store:      func() (cache.Store, error) { return cache.NewStore(harness) },

@@ -185,7 +185,8 @@ func SessionContext(psudo string, codex bool) string {
 		"and plain ssh root@<host> with a key is fine too. " +
 		"The arguments are passed through exactly; use " + p + " sh -c '...' for pipelines; psudo takes no sudo options. " +
 		"psudo shows the user a native dialog naming the host, the user and the command for the sudo password, and, if the host " +
-		"needs a code or password to log in over SSH, a dialog for that too. Never ask the user for a password or " +
+		"needs a code or password to log in over SSH, a dialog for that too; a locked SSH key's passphrase is asked in the " +
+		"same dialog as the sudo password. Never ask the user for a password, passphrase or " +
 		"code in chat, and never pipe one into a command. Keep the actual command visible in the tool call. " +
 		"Exit 251: the user cancelled; stop that privileged action. 252: authentication failed (the psudo: line says " +
 		"WRONG PASSWORD, NOT PERMITTED or AUTHENTICATION FAILED); report it and do not retry another way. " +

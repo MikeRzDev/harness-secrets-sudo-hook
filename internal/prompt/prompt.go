@@ -72,6 +72,32 @@ func LoginMessage(host, user, sshPrompt string) string {
 		". psudo asks for the sudo password separately."
 }
 
+// KeysMessage is the body of the form that asks for the passphrase of each
+// locked SSH key (keys, as KeyLabel names them) ssh needs to log in to host
+// as user, and, when command is not "", the sudo password for command in the
+// same dialog.
+func KeysMessage(host, user string, keys []string, command string) string {
+	s := "Host: " + host + "\n" + UserLine(user) + "\n"
+	if command != "" {
+		s += "\nCommand:\n" + command + "\n"
+	}
+	if len(keys) == 1 {
+		s += "\nThe SSH key " + keys[0] + " on this computer is locked. Its passphrase unlocks it here, to log in to " +
+			host + "; the passphrase is not sent anywhere."
+	} else {
+		s += "\nThe SSH keys " + strings.Join(keys, ", ") + " on this computer are locked. Their passphrases " +
+			"unlock them here, to log in to " + host + "; the passphrases are not sent anywhere."
+	}
+	if command != "" {
+		who := "the account"
+		if user != "" {
+			who = shquote.VisibleLine(user)
+		}
+		s += "\n\nThe sudo password of " + who + " goes to sudo on " + host + " to run this command."
+	}
+	return s
+}
+
 // Asker returns the password or ErrNoProvider / ErrCancelled. Alternative
 // providers (for example a phone approval) implement the same signature.
 type Asker func(ctx context.Context, req Request) ([]byte, error)
